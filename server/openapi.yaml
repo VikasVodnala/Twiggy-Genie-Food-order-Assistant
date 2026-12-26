@@ -1,0 +1,160 @@
+openapi: 3.1.0
+info:
+  title: Twiggy Genie Commerce & MCP API
+  version: 1.0.0
+  description: Shared commerce API powering Twiggy Genie web UI, Genie AI workspace, and external Streamable HTTP MCP clients.
+servers:
+  - url: http://127.0.0.1:4000
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /api/health:
+    get:
+      summary: Service health and capabilities
+      responses:
+        '200': { description: Healthy }
+  /api/eval/token:
+    post:
+      summary: Issue isolated bearer token for automated evaluation (test environment only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [diet, city, budget]
+              properties:
+                diet: { type: string, enum: [veg, jain, eggetarian, nonveg] }
+                allergens: { type: array, items: { type: string } }
+                city: { type: string, enum: [Hyderabad, Bengaluru, Mumbai, Delhi, Chennai, Pune] }
+                budget: { type: integer, minimum: 1 }
+      responses:
+        '201':
+          description: Token issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: { type: string }
+  /api/auth/signup:
+    post:
+      summary: Register a new user with explicit diet and allergen profile
+      responses:
+        '201': { description: Created }
+  /api/auth/login:
+    post:
+      summary: Sign in with email and password
+      responses:
+        '200': { description: Authenticated }
+  /api/me:
+    get:
+      summary: Fetch authenticated user, profile, and saved addresses
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/me/profile:
+    patch:
+      summary: Update diet, allergens, city, or budget (invalidates pending previews)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Updated }
+  /api/restaurants:
+    get:
+      summary: Server-backed restaurant search with diet, allergen, total budget, and distance ETA filters
+      responses:
+        '200': { description: OK }
+  /api/restaurants/{id}/menu:
+    get:
+      summary: Structured restaurant menu with allergen status and backend eligibility
+      responses:
+        '200': { description: OK }
+  /api/dishes:
+    get:
+      summary: Search popular or filtered dishes
+      responses:
+        '200': { description: OK }
+  /api/cart:
+    get:
+      summary: View authenticated user shared cart
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    delete:
+      summary: Clear authenticated user cart
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/cart/items:
+    post:
+      summary: Add item to cart (strictly validates restaurant status, diet, allergens, single-restaurant policy)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Added }
+  /api/cart/items/{id}:
+    patch:
+      summary: Update cart item quantity
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Updated }
+    delete:
+      summary: Remove cart item
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Removed }
+  /api/orders/preview:
+    post:
+      summary: Generate expiring, one-time, snapshot-bound confirmation_id
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Preview created }
+  /api/orders:
+    get:
+      summary: List authenticated user orders
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+    post:
+      summary: Atomically place order with valid confirmation_id and optional idempotency_key
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Placed }
+  /api/orders/{id}:
+    get:
+      summary: Get single order details and status history
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/orders/{id}/cancel:
+    post:
+      summary: Cancel order if permitted by backend policy (PLACED or ACCEPTED only)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Cancelled }
+  /api/orders/{id}/events:
+    get:
+      summary: SSE stream for live simulated order status updates
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: text/event-stream }
+  /api/genie/chat:
+    post:
+      summary: Send a message to Genie AI with visible tool trace and shared cart updates
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: OK }
+  /api/genie/chat/stream:
+    post:
+      summary: SSE streaming Genie AI chat endpoint
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: text/event-stream }
+  /mcp:
+    post:
+      summary: Authenticated Streamable HTTP MCP server exposing exactly 8 required tools
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: MCP JSON-RPC response }
