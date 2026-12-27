@@ -72,27 +72,30 @@ interface RawOrderRow {
 }
 
 function parseAddress(value: string): OrderView['address'] {
-  return (typeof value === 'string' ? JSON.parse(value) : value) as OrderView['address'];
+  return JSON.parse(value) as OrderView['address'];
 }
 
 function createCartHash(
   auth: AuthContext,
   cart: Awaited<ReturnType<typeof viewCart>>,
-  addressId: string
+  addressId: string,
 ): string {
-  if (!cart.restaurant) {
+  const cartId = cart.id;
+  const restaurant = cart.restaurant;
+
+  if (!cartId || !restaurant) {
     throw new DomainError(
       400,
       'CART_CHANGED',
-      'Your cart no longer has a restaurant selected.'
+      'Your cart no longer has a valid restaurant selected.',
     );
   }
 
   return computeCartSnapshotHash({
     userId: auth.user.id,
-    cartId: cart.id,
+    cartId,
     cartVersion: cart.version,
-    restaurantId: cart.restaurant.id,
+    restaurantId: restaurant.id,
     addressId,
     totalPaise: cart.pricing.total_paise,
     items: cart.items.map((item) => ({
@@ -106,7 +109,7 @@ function createCartHash(
 export async function previewOrder(
   db: Pool,
   auth: AuthContext,
-  options?: { address_id?: string; enforce_budget?: boolean }
+  options?: { address_id?: string; enforce_budget?: boolean },
 ): Promise<OrderPreview> {
   const address = options?.address_id
     ? auth.addresses.find((a) => a.id === options.address_id)
@@ -116,22 +119,27 @@ export async function previewOrder(
     throw new DomainError(
       400,
       'BAD_REQUEST',
-      'A valid delivery address belonging to your account is required.'
+      'A valid delivery address belonging to your account is required.',
     );
   }
 
   const cart = await viewCart(db, auth, address.id);
 
-  if (!cart.id || !cart.restaurant || cart.items.length === 0 || !cart.eta) {
+  const cartId = cart.id;
+  const restaurant = cart.restaurant;
+  const eta = cart.eta;
+
+  if (!cartId || !restaurant || cart.items.length === 0 || !eta) {
     throw new DomainError(
       400,
       'BAD_REQUEST',
-      'Your cart is empty. Add items before previewing an order.'
+      'Your cart is empty. Add items before previewing an order.',
     );
   }
 
   if (cart.violations.length > 0) {
     const first = cart.violations[0];
+
     throw new DomainError(400, first.code, first.message, {
       violations: cart.violations,
     });
@@ -145,23 +153,30 @@ export async function previewOrder(
       {
         total_paise: cart.pricing.total_paise,
         budget_paise: cart.pricing.budget_paise,
-      }
+      },
     );
   }
 
   const confirmationId = generateConfirmationId();
   const cartHash = createCartHash(auth, cart, address.id);
   const now = new Date();
+
   const expiresAt = new Date(
-    now.getTime() + config.confirmationTtlMinutes * 60 * 1000
+    now.getTime() + config.confirmationTtlMinutes * 60 * 1000,
   );
+
   const highValueRequired =
     cart.pricing.total_paise > HIGH_VALUE_THRESHOLD_PAISE;
 
   await runInTransaction(db, async (client) => {
     const lockedCart = await client.query<{ version: number }>(
-      'SELECT version FROM carts WHERE id = $1 AND user_id = $2 FOR UPDATE',
-      [cart.id, auth.user.id]
+      `
+        SELECT version
+        FROM carts
+        WHERE id = $1 AND user_id = $2
+        FOR UPDATE
+      `,
+      [cartId, auth.user.id],
     );
 
     if (
@@ -171,7 +186,7 @@ export async function previewOrder(
       throw new DomainError(
         409,
         'CART_CHANGED',
-        'Your cart changed while the preview was being prepared. Please preview the order again.'
+        'Your cart changed while the preview was being prepared. Please preview the order again.',
       );
     }
 
@@ -181,7 +196,7 @@ export async function previewOrder(
         SET expires_at = $1
         WHERE cart_id = $2 AND consumed_at IS NULL
       `,
-      [new Date(now.getTime() - 1000).toISOString(), cart.id]
+      [new Date(now.getTime() - 1000).toISOString(), cartId],
     );
 
     await client.query(
@@ -200,23 +215,23 @@ export async function previewOrder(
       [
         confirmationId,
         auth.user.id,
-        cart.id,
+        cartId,
         cart.version,
         cartHash,
         address.id,
-        cart.restaurant.id,
+        restaurant.id,
         cart.pricing.subtotal_paise,
         cart.pricing.delivery_fee_paise,
         cart.pricing.platform_fee_paise,
         cart.pricing.tax_paise,
         cart.pricing.total_paise,
-        cart.eta.eta_min_minutes,
-        cart.eta.eta_max_minutes,
-        cart.eta.basis,
+        eta.eta_min_minutes,
+        eta.eta_max_minutes,
+        eta.basis,
         highValueRequired,
         expiresAt.toISOString(),
         now.toISOString(),
-      ]
+      ],
     );
   });
 
@@ -226,32 +241,32 @@ export async function previewOrder(
 
   if (!cart.pricing.within_budget && cart.pricing.budget_paise !== null) {
     notes.push(
-      `Heads up: payable total ${formatRupees(cart.pricing.total_paise)} exceeds your default budget of ${formatRupees(cart.pricing.budget_paise)}.`
+      `Heads up: payable total ${formatRupees(cart.pricing.total_paise)} exceeds your default budget of ${formatRupees(cart.pricing.budget_paise)}.`,
     );
   }
 
   if (highValueRequired) {
     notes.push(
-      'High-value order (> ₹2,000): an additional explicit confirmation is required before placement.'
+      'High-value order (> ₹2,000): an additional explicit confirmation is required before placement.',
     );
   }
 
   return {
     confirmation_id: confirmationId,
-    cart_id: cart.id,
+    cart_id: cartId,
     cart_version: cart.version,
     cart_hash: cartHash,
     restaurant: {
-      id: cart.restaurant.id,
-      name: cart.restaurant.name,
-      city: cart.restaurant.city,
-      is_open: cart.restaurant.is_open,
-      image_url: cart.restaurant.image_url,
+      id: restaurant.id,
+      name: restaurant.name,
+      city: restaurant.city,
+      is_open: restaurant.is_open,
+      image_url: restaurant.image_url,
     },
     address,
     items: cart.items,
     pricing: cart.pricing,
-    eta: cart.eta,
+    eta,
     diet_allergen_check: {
       passed: true,
       diet: auth.profile.diet,
@@ -260,18 +275,13 @@ export async function previewOrder(
     },
     high_value_confirmation_required: highValueRequired,
     confirmation_prompt: highValueRequired
-      ? `This is a high-value order totalling ${formatRupees(cart.pricing.total_paise)} (including fees & GST) to ${address.area}, estimated in ${cart.eta.eta_min_minutes}–${cart.eta.eta_max_minutes} minutes. Please confirm explicitly that you want to place this order above ₹2,000.`
-      : `Your total is ${formatRupees(cart.pricing.total_paise)}, including fees & GST. Deliver to ${address.area}, estimated in ${cart.eta.eta_min_minutes}–${cart.eta.eta_max_minutes} minutes. Should I place this order?`,
+      ? `This is a high-value order totalling ${formatRupees(cart.pricing.total_paise)} (including fees & GST) to ${address.area}, estimated in ${eta.eta_min_minutes}–${eta.eta_max_minutes} minutes. Please confirm explicitly that you want to place this order above ₹2,000.`
+      : `Your total is ${formatRupees(cart.pricing.total_paise)}, including fees & GST. Deliver to ${address.area}, estimated in ${eta.eta_min_minutes}–${eta.eta_max_minutes} minutes. Should I place this order?`,
     expires_at: expiresAt.toISOString(),
     created_at: now.toISOString(),
   };
 }
 
-/**
- * Places an order atomically.
- * The user, cart and confirmation rows are locked before the live cart
- * is revalidated. Order creation and cart clearing commit together.
- */
 export async function placeOrder(
   db: Pool,
   auth: AuthContext,
@@ -279,38 +289,35 @@ export async function placeOrder(
     confirmation_id: string;
     idempotency_key?: string;
     high_value_confirmed?: boolean;
-  }
+  },
 ): Promise<OrderView> {
   if (!input.confirmation_id || typeof input.confirmation_id !== 'string') {
     throw new DomainError(
       400,
       'CONFIRMATION_INVALID',
-      'A valid confirmation_id from preview_order is required.'
+      'A valid confirmation_id from preview_order is required.',
     );
   }
 
-  // Obtain the cart ID so the transaction can lock the cart before
-  // locking the confirmation, matching previewOrder's lock order.
   const lookup = await db.query<{ cart_id: string }>(
     'SELECT cart_id FROM order_confirmations WHERE id = $1',
-    [input.confirmation_id]
+    [input.confirmation_id],
   );
 
   if (!lookup.rows[0]) {
     throw new DomainError(
       400,
       'CONFIRMATION_INVALID',
-      'Confirmation ID not found. Please call preview_order first.'
+      'Confirmation ID not found. Please call preview_order first.',
     );
   }
 
   const confirmationCartId = lookup.rows[0].cart_id;
 
   const orderId = await runInTransaction(db, async (client: PoolClient) => {
-    // Serialize submissions for this user, including idempotent retries.
     const userResult = await client.query(
       'SELECT id FROM users WHERE id = $1 FOR UPDATE',
-      [auth.user.id]
+      [auth.user.id],
     );
 
     if (!userResult.rows[0]) {
@@ -325,7 +332,7 @@ export async function placeOrder(
           WHERE user_id = $1 AND idempotency_key = $2
           LIMIT 1
         `,
-        [auth.user.id, input.idempotency_key]
+        [auth.user.id, input.idempotency_key],
       );
 
       if (existing.rows[0]) {
@@ -333,18 +340,21 @@ export async function placeOrder(
       }
     }
 
-    // Lock the cart first to keep lock ordering consistent with previewOrder
-    // and the cart mutation service.
     const cartLock = await client.query<{ id: string }>(
-      'SELECT id FROM carts WHERE id = $1 AND user_id = $2 FOR UPDATE',
-      [confirmationCartId, auth.user.id]
+      `
+        SELECT id
+        FROM carts
+        WHERE id = $1 AND user_id = $2
+        FOR UPDATE
+      `,
+      [confirmationCartId, auth.user.id],
     );
 
     if (!cartLock.rows[0]) {
       throw new DomainError(
         409,
         'CART_CHANGED',
-        'Your cart no longer exists. Please preview the order again.'
+        'Your cart no longer exists. Please preview the order again.',
       );
     }
 
@@ -355,7 +365,7 @@ export async function placeOrder(
         WHERE id = $1
         FOR UPDATE
       `,
-      [input.confirmation_id]
+      [input.confirmation_id],
     );
 
     const cfm = confirmationResult.rows[0];
@@ -364,7 +374,7 @@ export async function placeOrder(
       throw new DomainError(
         400,
         'CONFIRMATION_INVALID',
-        'Confirmation ID not found. Please call preview_order first.'
+        'Confirmation ID not found. Please call preview_order first.',
       );
     }
 
@@ -372,7 +382,7 @@ export async function placeOrder(
       throw new DomainError(
         403,
         'FORBIDDEN',
-        'This confirmation ID does not belong to your account.'
+        'This confirmation ID does not belong to your account.',
       );
     }
 
@@ -380,7 +390,7 @@ export async function placeOrder(
       throw new DomainError(
         409,
         'CONFIRMATION_USED',
-        'This confirmation ID has already been used. Preview the order again to place a new order.'
+        'This confirmation ID has already been used. Preview the order again to place a new order.',
       );
     }
 
@@ -388,7 +398,7 @@ export async function placeOrder(
       throw new DomainError(
         400,
         'CONFIRMATION_EXPIRED',
-        'This order preview has expired or was invalidated by a change. Please call preview_order again.'
+        'This order preview has expired or was invalidated by a change. Please call preview_order again.',
       );
     }
 
@@ -396,7 +406,7 @@ export async function placeOrder(
       throw new DomainError(
         400,
         'HIGH_VALUE_CONFIRMATION_REQUIRED',
-        `Orders above ₹2,000 require an extra explicit confirmation step (total: ${formatRupees(cfm.total_paise)}).`
+        `Orders above ₹2,000 require an extra explicit confirmation step (total: ${formatRupees(cfm.total_paise)}).`,
       );
     }
 
@@ -404,13 +414,17 @@ export async function placeOrder(
       throw new DomainError(
         409,
         'CART_CHANGED',
-        'Your cart has changed since preview. Please preview the order again.'
+        'Your cart has changed since preview. Please preview the order again.',
       );
     }
 
     const lockedCart = await client.query<{ version: number }>(
-      'SELECT version FROM carts WHERE id = $1 AND user_id = $2',
-      [cfm.cart_id, auth.user.id]
+      `
+        SELECT version
+        FROM carts
+        WHERE id = $1 AND user_id = $2
+      `,
+      [cfm.cart_id, auth.user.id],
     );
 
     if (
@@ -420,24 +434,32 @@ export async function placeOrder(
       throw new DomainError(
         409,
         'CART_CHANGED',
-        'Your cart items changed after preview. Please generate a fresh order preview.'
+        'Your cart items changed after preview. Please generate a fresh order preview.',
       );
     }
 
-    // Re-read dishes, restaurant, pricing and policy checks using the same
-    // transaction client while the cart row remains locked.
     const liveCart = await viewCart(client, auth, cfm.address_id);
 
-    if (!liveCart.restaurant || liveCart.items.length === 0 || !liveCart.eta) {
+    const liveCartId = liveCart.id;
+    const liveRestaurant = liveCart.restaurant;
+    const liveEta = liveCart.eta;
+
+    if (
+      !liveCartId ||
+      !liveRestaurant ||
+      liveCart.items.length === 0 ||
+      !liveEta
+    ) {
       throw new DomainError(
         400,
         'CART_CHANGED',
-        'Your cart is empty or has changed since preview. Please preview again.'
+        'Your cart is empty or has changed since preview. Please preview again.',
       );
     }
 
     if (liveCart.violations.length > 0) {
       const first = liveCart.violations[0];
+
       throw new DomainError(400, first.code, first.message, {
         violations: liveCart.violations,
       });
@@ -447,7 +469,7 @@ export async function placeOrder(
       throw new DomainError(
         409,
         'CART_CHANGED',
-        'Your cart changed after preview. Please generate a fresh order preview.'
+        'Your cart changed after preview. Please generate a fresh order preview.',
       );
     }
 
@@ -465,7 +487,7 @@ export async function placeOrder(
       throw new DomainError(
         409,
         code,
-        'Cart items, prices, or profile rules changed after preview. Please generate a fresh preview_order.'
+        'Cart items, prices, or profile rules changed after preview. Please generate a fresh preview_order.',
       );
     }
 
@@ -477,7 +499,7 @@ export async function placeOrder(
       throw new DomainError(
         400,
         'BAD_REQUEST',
-        'The delivery address is no longer available. Please select an address and preview again.'
+        'The delivery address is no longer available. Please select an address and preview again.',
       );
     }
 
@@ -489,14 +511,14 @@ export async function placeOrder(
         SET consumed_at = $1
         WHERE id = $2 AND consumed_at IS NULL
       `,
-      [now, cfm.id]
+      [now, cfm.id],
     );
 
     if (consumeResult.rowCount !== 1) {
       throw new DomainError(
         409,
         'CONFIRMATION_USED',
-        'Confirmation ID was already consumed.'
+        'Confirmation ID was already consumed.',
       );
     }
 
@@ -520,12 +542,12 @@ export async function placeOrder(
       [
         newOrderId,
         auth.user.id,
-        liveCart.restaurant.id,
+        liveRestaurant.id,
         JSON.stringify({
           label: address.label ?? 'Home',
           line1: address.line1 ?? '',
-          area: address.area ?? liveCart.restaurant.city,
-          city: address.city ?? liveCart.restaurant.city,
+          area: address.area ?? liveRestaurant.city,
+          city: address.city ?? liveRestaurant.city,
           pincode: address.pincode ?? '',
         }),
         liveCart.pricing.subtotal_paise,
@@ -539,7 +561,7 @@ export async function placeOrder(
         cfm.id,
         input.idempotency_key ?? null,
         now,
-      ]
+      ],
     );
 
     for (const item of liveCart.items) {
@@ -560,7 +582,7 @@ export async function placeOrder(
           item.unit_price_paise,
           item.is_veg,
           item.is_jain_friendly,
-        ]
+        ],
       );
     }
 
@@ -571,12 +593,12 @@ export async function placeOrder(
         )
         VALUES ($1, $2, NULL, 'PLACED', 'commerce_api', 'Order confirmed and placed', $3)
       `,
-      [randomId('ose'), newOrderId, now]
+      [randomId('ose'), newOrderId, now],
     );
 
     await client.query(
       'DELETE FROM cart_items WHERE cart_id = $1',
-      [liveCart.id]
+      [liveCartId],
     );
 
     await client.query(
@@ -585,7 +607,7 @@ export async function placeOrder(
         SET restaurant_id = NULL, version = version + 1, updated_at = $1
         WHERE id = $2
       `,
-      [now, liveCart.id]
+      [now, liveCartId],
     );
 
     return newOrderId;
@@ -600,7 +622,7 @@ export async function placeOrder(
 export async function getOrderById(
   db: Pool,
   auth: AuthContext,
-  orderId: string
+  orderId: string,
 ): Promise<OrderView> {
   const result = await db.query<RawOrderRow>(
     `
@@ -612,7 +634,7 @@ export async function getOrderById(
       JOIN restaurants r ON r.id = o.restaurant_id
       WHERE o.id = $1
     `,
-    [orderId]
+    [orderId],
   );
 
   const row = result.rows[0];
@@ -621,7 +643,7 @@ export async function getOrderById(
     throw new DomainError(
       404,
       'NOT_FOUND',
-      `Order "${orderId}" was not found.`
+      `Order "${orderId}" was not found.`,
     );
   }
 
@@ -629,7 +651,7 @@ export async function getOrderById(
     throw new DomainError(
       403,
       'FORBIDDEN',
-      'You do not have permission to view this order.'
+      'You do not have permission to view this order.',
     );
   }
 
@@ -649,7 +671,7 @@ export async function getOrderById(
       WHERE order_id = $1
       ORDER BY id ASC
     `,
-    [orderId]
+    [orderId],
   );
 
   const eventResult = await db.query<OrderStatusEvent>(
@@ -660,7 +682,7 @@ export async function getOrderById(
       WHERE order_id = $1
       ORDER BY created_at ASC
     `,
-    [orderId]
+    [orderId],
   );
 
   return {
@@ -699,7 +721,7 @@ export async function getOrderById(
 
 export async function listUserOrders(
   db: Pool,
-  auth: AuthContext
+  auth: AuthContext,
 ): Promise<OrderView[]> {
   const result = await db.query<{ id: string }>(
     `
@@ -709,11 +731,11 @@ export async function listUserOrders(
       ORDER BY created_at DESC
       LIMIT 30
     `,
-    [auth.user.id]
+    [auth.user.id],
   );
 
   return Promise.all(
-    result.rows.map((row) => getOrderById(db, auth, row.id))
+    result.rows.map((row) => getOrderById(db, auth, row.id)),
   );
 }
 
@@ -721,9 +743,8 @@ export async function cancelOrder(
   db: Pool,
   auth: AuthContext,
   orderId: string,
-  reason?: string
+  reason?: string,
 ): Promise<OrderView> {
-  // Verify ownership before attempting the status transition.
   await getOrderById(db, auth, orderId);
 
   const changed = await transitionOrderStatus(
@@ -731,14 +752,14 @@ export async function cancelOrder(
     orderId,
     'CANCELLED',
     'user_request',
-    reason?.trim() || 'Cancelled by user'
+    reason?.trim() || 'Cancelled by user',
   );
 
   if (!changed) {
     throw new DomainError(
       400,
       'CANCELLATION_NOT_ALLOWED',
-      `Order "${orderId}" cannot be cancelled because its status no longer permits cancellation.`
+      `Order "${orderId}" cannot be cancelled because its status no longer permits cancellation.`,
     );
   }
 
@@ -750,7 +771,7 @@ export async function transitionOrderStatus(
   orderId: string,
   nextStatus: OrderStatus,
   source: string,
-  note?: string
+  note?: string,
 ): Promise<boolean> {
   const now = new Date().toISOString();
 
@@ -760,7 +781,7 @@ export async function transitionOrderStatus(
       status: OrderStatus;
     }>(
       'SELECT user_id, status FROM orders WHERE id = $1 FOR UPDATE',
-      [orderId]
+      [orderId],
     );
 
     const row = result.rows[0];
@@ -787,7 +808,7 @@ export async function transitionOrderStatus(
         nextStatus === 'CANCELLED' ? note ?? 'Cancelled' : null,
         now,
         orderId,
-      ]
+      ],
     );
 
     await client.query(
@@ -805,7 +826,7 @@ export async function transitionOrderStatus(
         source,
         note ?? null,
         now,
-      ]
+      ],
     );
 
     return true;
