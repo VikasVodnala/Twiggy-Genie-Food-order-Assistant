@@ -76,7 +76,7 @@ function extractBearer(req: Request): string | undefined {
 function authOf(req: Request): AuthContext {
   const auth = (req as AuthedRequest).auth;
   if (!auth) {
-    throw new DomainError('Authentication required', 'UNAUTHORIZED', 401);
+    throw new DomainError(401, 'UNAUTHORIZED', 'Authentication required');
   }
   return auth;
 }
