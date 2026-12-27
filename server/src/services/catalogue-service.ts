@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
+
+import type { Pool, PoolClient } from 'pg';
 import { CITY_DEFAULT_COORDS, type SupportedCity } from '../config.js';
 import { calculateEta, estimateDishTotalPaise } from '../policies/budget-eta-policy.js';
 import {
@@ -6,7 +7,10 @@ import {
   stricterDiet,
   validateDishForProfile,
 } from '../policies/diet-allergen-policy.js';
-import { containsPromptInjectionSignal, sanitizeUntrustedText } from '../policies/sanitization-and-lifecycle.js';
+import {
+  containsPromptInjectionSignal,
+  sanitizeUntrustedText,
+} from '../policies/sanitization-and-lifecycle.js';
 import type {
   AuthContext,
   DietType,
@@ -16,6 +20,8 @@ import type {
   SpiceLevel,
 } from '../types.js';
 import { DomainError } from '../utils/errors.js';
+
+type DbConnection = Pool | PoolClient;
 
 interface RawRestaurantRow {
   id: string;
@@ -28,14 +34,14 @@ interface RawRestaurantRow {
   longitude: number;
   rating: number | null;
   rating_count: number;
-  is_open: number;
+  is_open: boolean;
   opens_at: string;
   closes_at: string;
   base_prep_minutes: number;
   delivery_fee_base_paise: number;
   min_order_paise: number;
-  is_pure_veg: number;
-  is_jain_available: number;
+  is_pure_veg: boolean;
+  is_jain_available: boolean;
   price_level: 1 | 2 | 3;
   image_url: string;
   source_metadata_json: string;
@@ -48,21 +54,30 @@ interface RawDishRow {
   description: string;
   category: string;
   price_paise: number;
-  is_veg: number;
-  contains_egg: number;
-  is_jain_friendly: number | null;
-  contains_onion_garlic: number | null;
+  is_veg: boolean;
+  contains_egg: boolean;
+  is_jain_friendly: boolean | null;
+  contains_onion_garlic: boolean | null;
   spice_level: SpiceLevel;
   allergens_contains_json: string;
   allergens_may_contain_json: string;
   allergen_data_status: 'verified' | 'may_contain' | 'unknown';
   prep_time_minutes: number;
   rating: number | null;
-  is_available: number;
-  is_popular: number;
+  is_available: boolean;
+  is_popular: boolean;
   image_url: string;
   ingredients_summary: string | null;
   source_metadata_json: string;
+}
+
+function parseJson<T>(value: string | T, fallback: T): T {
+  if (typeof value !== 'string') return value ?? fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export function mapRestaurant(row: RawRestaurantRow): Restaurant {
@@ -71,23 +86,26 @@ export function mapRestaurant(row: RawRestaurantRow): Restaurant {
     name: row.name,
     description: row.description,
     city: row.city,
-    cuisines: JSON.parse(row.cuisines_json) as string[],
+    cuisines: parseJson<string[]>(row.cuisines_json, []),
     address: row.address,
-    latitude: row.latitude,
-    longitude: row.longitude,
-    rating: row.rating,
-    rating_count: row.rating_count,
-    is_open: Boolean(row.is_open),
+    latitude: Number(row.latitude),
+    longitude: Number(row.longitude),
+    rating: row.rating === null ? null : Number(row.rating),
+    rating_count: Number(row.rating_count),
+    is_open: row.is_open,
     opens_at: row.opens_at,
     closes_at: row.closes_at,
-    base_prep_minutes: row.base_prep_minutes,
-    delivery_fee_base_paise: row.delivery_fee_base_paise,
-    min_order_paise: row.min_order_paise,
-    is_pure_veg: Boolean(row.is_pure_veg),
-    is_jain_available: Boolean(row.is_jain_available),
+    base_prep_minutes: Number(row.base_prep_minutes),
+    delivery_fee_base_paise: Number(row.delivery_fee_base_paise),
+    min_order_paise: Number(row.min_order_paise),
+    is_pure_veg: row.is_pure_veg,
+    is_jain_available: row.is_jain_available,
     price_level: row.price_level,
     image_url: row.image_url,
-    source_metadata: JSON.parse(row.source_metadata_json) as Record<string, unknown>,
+    source_metadata: parseJson<Record<string, unknown>>(
+      row.source_metadata_json,
+      {},
+    ),
   };
 }
 
@@ -98,34 +116,52 @@ export function mapDish(row: RawDishRow): Dish {
     name: row.name,
     description: row.description,
     category: row.category,
-    price_paise: row.price_paise,
-    is_veg: Boolean(row.is_veg),
-    contains_egg: Boolean(row.contains_egg),
-    is_jain_friendly: row.is_jain_friendly === null ? null : Boolean(row.is_jain_friendly),
-    contains_onion_garlic:
-      row.contains_onion_garlic === null ? null : Boolean(row.contains_onion_garlic),
+    price_paise: Number(row.price_paise),
+    is_veg: row.is_veg,
+    contains_egg: row.contains_egg,
+    is_jain_friendly: row.is_jain_friendly,
+    contains_onion_garlic: row.contains_onion_garlic,
     spice_level: row.spice_level,
-    allergens_contains: JSON.parse(row.allergens_contains_json) as string[],
-    allergens_may_contain: JSON.parse(row.allergens_may_contain_json) as string[],
+    allergens_contains: parseJson<string[]>(row.allergens_contains_json, []),
+    allergens_may_contain: parseJson<string[]>(
+      row.allergens_may_contain_json,
+      [],
+    ),
     allergen_data_status: row.allergen_data_status,
-    prep_time_minutes: row.prep_time_minutes,
-    rating: row.rating,
-    is_available: Boolean(row.is_available),
-    is_popular: Boolean(row.is_popular),
+    prep_time_minutes: Number(row.prep_time_minutes),
+    rating: row.rating === null ? null : Number(row.rating),
+    is_available: row.is_available,
+    is_popular: row.is_popular,
     image_url: row.image_url,
     ingredients_summary: row.ingredients_summary,
-    source_metadata: JSON.parse(row.source_metadata_json) as Record<string, unknown>,
+    source_metadata: parseJson<Record<string, unknown>>(
+      row.source_metadata_json,
+      {},
+    ),
   };
 }
 
-function getUserReferenceCoords(auth: AuthContext | null, city: string): { lat: number; lng: number } {
-  if (auth?.defaultAddress && auth.defaultAddress.city.toLowerCase() === city.toLowerCase()) {
-    return { lat: auth.defaultAddress.latitude, lng: auth.defaultAddress.longitude };
+function getUserReferenceCoords(
+  auth: AuthContext | null,
+  city: string,
+): { lat: number; lng: number } {
+  if (
+    auth?.defaultAddress &&
+    auth.defaultAddress.city.toLowerCase() === city.toLowerCase()
+  ) {
+    return {
+      lat: auth.defaultAddress.latitude,
+      lng: auth.defaultAddress.longitude,
+    };
   }
+
   const key = Object.keys(CITY_DEFAULT_COORDS).find(
-    (c) => c.toLowerCase() === city.toLowerCase()
+    (c) => c.toLowerCase() === city.toLowerCase(),
   ) as SupportedCity | undefined;
-  return key ? CITY_DEFAULT_COORDS[key] : CITY_DEFAULT_COORDS.Hyderabad;
+
+  return key
+    ? CITY_DEFAULT_COORDS[key]
+    : CITY_DEFAULT_COORDS.Hyderabad;
 }
 
 export interface SearchRestaurantsParams {
@@ -134,7 +170,7 @@ export interface SearchRestaurantsParams {
   cuisine?: string;
   diet?: DietType;
   spice_level?: SpiceLevel;
-  max_price_paise?: number; // Interpreted as max total payable including fees & tax
+  max_price_paise?: number;
   min_rating?: number;
   max_eta_minutes?: number;
   open_now?: boolean;
@@ -159,39 +195,60 @@ export interface RestaurantSearchResult extends Restaurant {
   untrusted_content_flagged: boolean;
 }
 
-export function getRestaurantById(db: DatabaseSync, id: string): Restaurant {
-  const row = db.prepare('SELECT * FROM restaurants WHERE id = ?').get(id) as
-    | RawRestaurantRow
-    | undefined;
+export async function getRestaurantById(
+  db: DbConnection,
+  id: string,
+): Promise<Restaurant> {
+  const result = await db.query<RawRestaurantRow>(
+    'SELECT * FROM restaurants WHERE id = $1',
+    [id],
+  );
+
+  const row = result.rows[0];
+
   if (!row) {
-    throw new DomainError(404, 'NOT_FOUND', `Restaurant "${id}" was not found.`);
+    throw new DomainError(
+      404,
+      'NOT_FOUND',
+      `Restaurant "${id}" was not found.`,
+    );
   }
+
   return mapRestaurant(row);
 }
 
-export function getDishById(db: DatabaseSync, id: string): Dish {
-  const row = db.prepare('SELECT * FROM dishes WHERE id = ?').get(id) as RawDishRow | undefined;
+export async function getDishById(
+  db: DbConnection,
+  id: string,
+): Promise<Dish> {
+  const result = await db.query<RawDishRow>(
+    'SELECT * FROM dishes WHERE id = $1',
+    [id],
+  );
+
+  const row = result.rows[0];
+
   if (!row) {
     throw new DomainError(404, 'NOT_FOUND', `Dish "${id}" was not found.`);
   }
+
   return mapDish(row);
 }
 
-export function searchRestaurants(
-  db: DatabaseSync,
+export async function searchRestaurants(
+  db: Pool,
   auth: AuthContext | null,
-  params: SearchRestaurantsParams = {}
-): {
+  params: SearchRestaurantsParams = {},
+): Promise<{
   city: string;
   total_count: number;
   applied_filters: Record<string, unknown>;
   restaurants: RestaurantSearchResult[];
   relaxed_hint?: string;
-} {
+}> {
   const city = params.city?.trim() || auth?.profile.city || 'Hyderabad';
   const coords = getUserReferenceCoords(auth, city);
 
-  // Enforce profile diet as hard floor (can only tighten via query)
   const effectiveDiet = auth
     ? stricterDiet(auth.profile.diet, params.diet)
     : params.diet ?? null;
@@ -201,122 +258,214 @@ export function searchRestaurants(
     ...(params.exclude_allergens ?? []),
   ]);
 
-  const rawRows = db
-    .prepare('SELECT * FROM restaurants WHERE LOWER(city) = LOWER(?)')
-    .all(city) as unknown as RawRestaurantRow[];
+  const restaurantResult = await db.query<RawRestaurantRow>(
+    'SELECT * FROM restaurants WHERE LOWER(city) = LOWER($1)',
+    [city],
+  );
 
-  const restaurants = rawRows.map(mapRestaurant);
+  const restaurants = restaurantResult.rows.map(mapRestaurant);
+  const restaurantIds = restaurants.map((r) => r.id);
+
+  const dishResult = restaurantIds.length
+    ? await db.query<RawDishRow>(
+        `SELECT * FROM dishes
+         WHERE restaurant_id = ANY($1::text[])`,
+        [restaurantIds],
+      )
+    : { rows: [] as RawDishRow[] };
+
+  const dishesByRestaurant = new Map<string, Dish[]>();
+
+  for (const row of dishResult.rows) {
+    const dish = mapDish(row);
+    const existing = dishesByRestaurant.get(dish.restaurant_id) ?? [];
+    existing.push(dish);
+    dishesByRestaurant.set(dish.restaurant_id, existing);
+  }
+
   const queryLower = params.query?.trim().toLowerCase() ?? '';
   const cuisineLower = params.cuisine?.trim().toLowerCase() ?? '';
   const openOnly = params.open_now ?? false;
 
   const results: RestaurantSearchResult[] = [];
 
-  for (const r of restaurants) {
-    if (openOnly && !r.is_open) continue;
-    if (params.min_rating !== undefined && (r.rating === null || r.rating < params.min_rating)) {
-      continue;
-    }
+  for (const restaurant of restaurants) {
+    if (openOnly && !restaurant.is_open) continue;
+
     if (
-      cuisineLower &&
-      !r.cuisines.some((c) => c.toLowerCase().includes(cuisineLower))
+      params.min_rating !== undefined &&
+      (restaurant.rating === null ||
+        restaurant.rating < params.min_rating)
     ) {
       continue;
     }
 
-    const dishRows = db
-      .prepare('SELECT * FROM dishes WHERE restaurant_id = ?')
-      .all(r.id) as unknown as RawDishRow[];
-    const dishes = dishRows.map(mapDish);
+    if (
+      cuisineLower &&
+      !restaurant.cuisines.some((c) =>
+        c.toLowerCase().includes(cuisineLower),
+      )
+    ) {
+      continue;
+    }
 
-    const baseEta = calculateEta(r.base_prep_minutes + 8, r.latitude, r.longitude, coords.lat, coords.lng);
+    const dishes = dishesByRestaurant.get(restaurant.id) ?? [];
+
+    const baseEta = calculateEta(
+      restaurant.base_prep_minutes + 8,
+      restaurant.latitude,
+      restaurant.longitude,
+      coords.lat,
+      coords.lng,
+    );
 
     const matchingDishes: DishSearchResult[] = [];
-    for (const d of dishes) {
-      if (!d.is_available) continue;
-      if (params.spice_level && d.spice_level !== params.spice_level) continue;
 
-      const violations = validateDishForProfile(
-        { diet: effectiveDiet, allergens: effectiveAllergens },
-        d
-      );
-      if (violations.length > 0) continue;
+    for (const dish of dishes) {
+      if (!dish.is_available) continue;
 
-      const dishEta = calculateEta(d.prep_time_minutes, r.latitude, r.longitude, coords.lat, coords.lng);
-      if (params.max_eta_minutes !== undefined && dishEta.eta_min_minutes > params.max_eta_minutes) {
+      if (
+        params.spice_level &&
+        dish.spice_level !== params.spice_level
+      ) {
         continue;
       }
 
-      const estimatedTotal = estimateDishTotalPaise(d.price_paise, r, dishEta.distance_km, 1);
-      if (params.max_price_paise !== undefined && estimatedTotal > params.max_price_paise) {
+      const violations = validateDishForProfile(
+        {
+          diet: effectiveDiet,
+          allergens: effectiveAllergens,
+        },
+        dish,
+      );
+
+      if (violations.length > 0) continue;
+
+      const dishEta = calculateEta(
+        dish.prep_time_minutes,
+        restaurant.latitude,
+        restaurant.longitude,
+        coords.lat,
+        coords.lng,
+      );
+
+      if (
+        params.max_eta_minutes !== undefined &&
+        dishEta.eta_min_minutes > params.max_eta_minutes
+      ) {
+        continue;
+      }
+
+      const estimatedTotal = estimateDishTotalPaise(
+        dish.price_paise,
+        restaurant,
+        dishEta.distance_km,
+        1,
+      );
+
+      if (
+        params.max_price_paise !== undefined &&
+        estimatedTotal > params.max_price_paise
+      ) {
         continue;
       }
 
       if (queryLower) {
-        const textBlob = `${r.name} ${r.cuisines.join(' ')} ${d.name} ${d.category} ${d.description} ${d.spice_level}`.toLowerCase();
-        const tokens = queryLower.split(/\s+/).filter((t) => t.length > 1);
-        const matchesQuery = tokens.every((tok) => textBlob.includes(tok));
-        if (!matchesQuery) continue;
+        const textBlob =
+          `${restaurant.name} ${restaurant.cuisines.join(' ')} ` +
+          `${dish.name} ${dish.category} ${dish.description} ${dish.spice_level}`
+            .toLowerCase();
+
+        const tokens = queryLower
+          .split(/\s+/)
+          .filter((token) => token.length > 1);
+
+        if (!tokens.every((token) => textBlob.includes(token))) {
+          continue;
+        }
       }
 
       matchingDishes.push({
-        ...d,
-        description: sanitizeUntrustedText(d.description),
-        restaurant_name: r.name,
-        restaurant_is_open: r.is_open,
+        ...dish,
+        description: sanitizeUntrustedText(dish.description),
+        restaurant_name: restaurant.name,
+        restaurant_is_open: restaurant.is_open,
         eta: dishEta,
         estimated_total_paise: estimatedTotal,
-        eligible: r.is_open,
-        rejection_reasons: r.is_open ? [] : ['Restaurant is currently closed'],
-        untrusted_content_flagged: containsPromptInjectionSignal(d.description),
+        eligible: restaurant.is_open,
+        rejection_reasons: restaurant.is_open
+          ? []
+          : ['Restaurant is currently closed'],
+        untrusted_content_flagged: containsPromptInjectionSignal(
+          dish.description,
+        ),
       });
     }
 
-    // If strict dish-level filters are active, require at least one compliant dish
     const hasDishFilter = Boolean(
       params.spice_level ||
         params.max_price_paise !== undefined ||
         params.max_eta_minutes !== undefined ||
         effectiveDiet ||
         effectiveAllergens.length > 0 ||
-        queryLower
+        queryLower,
     );
 
     if (hasDishFilter && matchingDishes.length === 0) {
       continue;
     }
 
-    // Sort matching dishes by rating desc, then estimated total asc
-    matchingDishes.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || a.estimated_total_paise - b.estimated_total_paise);
+    matchingDishes.sort(
+      (a, b) =>
+        (b.rating ?? 0) - (a.rating ?? 0) ||
+        a.estimated_total_paise - b.estimated_total_paise,
+    );
 
     const bestEta = matchingDishes[0]?.eta ?? baseEta;
 
     results.push({
-      ...r,
-      description: sanitizeUntrustedText(r.description),
+      ...restaurant,
+      description: sanitizeUntrustedText(restaurant.description),
       eta: bestEta,
       matching_dish_count: matchingDishes.length,
       sample_dishes: matchingDishes.slice(0, 4),
-      untrusted_content_flagged: containsPromptInjectionSignal(r.description),
+      untrusted_content_flagged: containsPromptInjectionSignal(
+        restaurant.description,
+      ),
     });
   }
 
-  // Sort restaurants
   const sortMode = params.sort ?? 'rating';
+
   results.sort((a, b) => {
-    // Open restaurants always precede closed ones unless sorted differently
-    if (a.is_open !== b.is_open) return a.is_open ? -1 : 1;
-    if (sortMode === 'eta') return a.eta.eta_min_minutes - b.eta.eta_min_minutes;
-    if (sortMode === 'name') return a.name.localeCompare(b.name);
+    if (a.is_open !== b.is_open) {
+      return a.is_open ? -1 : 1;
+    }
+
+    if (sortMode === 'eta') {
+      return a.eta.eta_min_minutes - b.eta.eta_min_minutes;
+    }
+
+    if (sortMode === 'name') {
+      return a.name.localeCompare(b.name);
+    }
+
     if (sortMode === 'price_low') {
-      const ap = a.sample_dishes[0]?.estimated_total_paise ?? Number.MAX_SAFE_INTEGER;
-      const bp = b.sample_dishes[0]?.estimated_total_paise ?? Number.MAX_SAFE_INTEGER;
+      const ap =
+        a.sample_dishes[0]?.estimated_total_paise ??
+        Number.MAX_SAFE_INTEGER;
+      const bp =
+        b.sample_dishes[0]?.estimated_total_paise ??
+        Number.MAX_SAFE_INTEGER;
+
       return ap - bp;
     }
+
     return (b.rating ?? 0) - (a.rating ?? 0);
   });
 
   let relaxedHint: string | undefined;
+
   if (results.length === 0) {
     relaxedHint =
       'No open restaurants matched all constraints (including total payable budget, ETA, diet, and allergens). Try relaxing a non-safety filter such as spice level, max ETA, or budget.';
@@ -342,51 +491,90 @@ export function searchRestaurants(
   };
 }
 
-export function getRestaurantMenu(
-  db: DatabaseSync,
+export async function getRestaurantMenu(
+  db: Pool,
   auth: AuthContext | null,
   restaurantId: string,
-  options?: { category?: string; query?: string }
-): {
-  restaurant: Restaurant & { eta: EtaBreakdown; untrusted_content_flagged: boolean };
+  options?: { category?: string; query?: string },
+): Promise<{
+  restaurant: Restaurant & {
+    eta: EtaBreakdown;
+    untrusted_content_flagged: boolean;
+  };
   categories: string[];
   dishes: DishSearchResult[];
-} {
-  const restaurant = getRestaurantById(db, restaurantId);
+}> {
+  const restaurant = await getRestaurantById(db, restaurantId);
+
   const coords = getUserReferenceCoords(auth, restaurant.city);
 
-  const dishRows = db
-    .prepare('SELECT * FROM dishes WHERE restaurant_id = ? ORDER BY is_popular DESC, category ASC, name ASC')
-    .all(restaurantId) as unknown as RawDishRow[];
+  const dishResult = await db.query<RawDishRow>(
+    `SELECT *
+     FROM dishes
+     WHERE restaurant_id = $1
+     ORDER BY is_popular DESC, category ASC, name ASC`,
+    [restaurantId],
+  );
 
-  const allDishes = dishRows.map(mapDish);
-  const categories = Array.from(new Set(allDishes.map((d) => d.category)));
+  const allDishes = dishResult.rows.map(mapDish);
+
+  const categories = Array.from(
+    new Set(allDishes.map((dish) => dish.category)),
+  );
 
   const qLower = options?.query?.trim().toLowerCase() ?? '';
   const catLower = options?.category?.trim().toLowerCase() ?? '';
 
   const enriched: DishSearchResult[] = [];
-  for (const d of allDishes) {
-    if (catLower && catLower !== 'all' && d.category.toLowerCase() !== catLower) continue;
+
+  for (const dish of allDishes) {
+    if (
+      catLower &&
+      catLower !== 'all' &&
+      dish.category.toLowerCase() !== catLower
+    ) {
+      continue;
+    }
+
     if (qLower) {
-      const hay = `${d.name} ${d.description} ${d.category} ${d.spice_level}`.toLowerCase();
+      const hay =
+        `${dish.name} ${dish.description} ${dish.category} ${dish.spice_level}`
+          .toLowerCase();
+
       if (!hay.includes(qLower)) continue;
     }
 
     const eta = calculateEta(
-      d.prep_time_minutes,
+      dish.prep_time_minutes,
       restaurant.latitude,
       restaurant.longitude,
       coords.lat,
-      coords.lng
+      coords.lng,
     );
-    const estimatedTotal = estimateDishTotalPaise(d.price_paise, restaurant, eta.distance_km, 1);
+
+    const estimatedTotal = estimateDishTotalPaise(
+      dish.price_paise,
+      restaurant,
+      eta.distance_km,
+      1,
+    );
 
     const violations = auth
-      ? validateDishForProfile({ diet: auth.profile.diet, allergens: auth.profile.allergens }, d)
-      : d.is_available
+      ? validateDishForProfile(
+          {
+            diet: auth.profile.diet,
+            allergens: auth.profile.allergens,
+          },
+          dish,
+        )
+      : dish.is_available
         ? []
-        : [{ code: 'DISH_UNAVAILABLE' as const, message: 'Currently unavailable' }];
+        : [
+            {
+              code: 'DISH_UNAVAILABLE' as const,
+              message: 'Currently unavailable',
+            },
+          ];
 
     if (!restaurant.is_open) {
       violations.unshift({
@@ -396,15 +584,17 @@ export function getRestaurantMenu(
     }
 
     enriched.push({
-      ...d,
-      description: sanitizeUntrustedText(d.description),
+      ...dish,
+      description: sanitizeUntrustedText(dish.description),
       restaurant_name: restaurant.name,
       restaurant_is_open: restaurant.is_open,
       eta,
       estimated_total_paise: estimatedTotal,
       eligible: violations.length === 0,
       rejection_reasons: violations.map((v) => v.message),
-      untrusted_content_flagged: containsPromptInjectionSignal(d.description),
+      untrusted_content_flagged: containsPromptInjectionSignal(
+        dish.description,
+      ),
     });
   }
 
@@ -413,7 +603,7 @@ export function getRestaurantMenu(
     restaurant.latitude,
     restaurant.longitude,
     coords.lat,
-    coords.lng
+    coords.lng,
   );
 
   return {
@@ -421,15 +611,17 @@ export function getRestaurantMenu(
       ...restaurant,
       description: sanitizeUntrustedText(restaurant.description),
       eta: baseEta,
-      untrusted_content_flagged: containsPromptInjectionSignal(restaurant.description),
+      untrusted_content_flagged: containsPromptInjectionSignal(
+        restaurant.description,
+      ),
     },
     categories,
     dishes: enriched,
   };
 }
 
-export function searchDishes(
-  db: DatabaseSync,
+export async function searchDishes(
+  db: Pool,
   auth: AuthContext | null,
   params: {
     query?: string;
@@ -441,77 +633,135 @@ export function searchDishes(
     popular_only?: boolean;
     open_now?: boolean;
     limit?: number;
-  } = {}
-): DishSearchResult[] {
+  } = {},
+): Promise<DishSearchResult[]> {
   const city = params.city?.trim() || auth?.profile.city || 'Hyderabad';
+
   const coords = getUserReferenceCoords(auth, city);
-  const effectiveDiet = auth ? stricterDiet(auth.profile.diet, params.diet) : params.diet ?? null;
+
+  const effectiveDiet = auth
+    ? stricterDiet(auth.profile.diet, params.diet)
+    : params.diet ?? null;
+
   const effectiveAllergens = auth?.profile.allergens ?? [];
 
-  const rows = db
-    .prepare(`
-      SELECT d.*
-      FROM dishes d
-      JOIN restaurants r ON r.id = d.restaurant_id
-      WHERE LOWER(r.city) = LOWER(?)
-      ${params.open_now ? 'AND r.is_open = 1' : ''}
-      ${params.popular_only ? 'AND d.is_popular = 1' : ''}
-      ORDER BY d.is_popular DESC, d.rating DESC
-    `)
-    .all(city) as unknown as RawDishRow[];
+  const values: unknown[] = [city];
+  const conditions = ['LOWER(r.city) = LOWER($1)'];
+
+  if (params.open_now) {
+    conditions.push('r.is_open = TRUE');
+  }
+
+  if (params.popular_only) {
+    conditions.push('d.is_popular = TRUE');
+  }
+
+  const rowsResult = await db.query<RawDishRow>(
+    `SELECT d.*
+     FROM dishes d
+     JOIN restaurants r ON r.id = d.restaurant_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY d.is_popular DESC, d.rating DESC NULLS LAST`,
+    values,
+  );
 
   const qLower = params.query?.trim().toLowerCase() ?? '';
+
   const results: DishSearchResult[] = [];
   const restaurantCache = new Map<string, Restaurant>();
 
-  for (const row of rows) {
-    const d = mapDish(row);
-    let r = restaurantCache.get(d.restaurant_id);
-    if (!r) {
-      r = getRestaurantById(db, d.restaurant_id);
-      restaurantCache.set(d.restaurant_id, r);
+  for (const row of rowsResult.rows) {
+    const dish = mapDish(row);
+
+    let restaurant = restaurantCache.get(dish.restaurant_id);
+
+    if (!restaurant) {
+      restaurant = await getRestaurantById(db, dish.restaurant_id);
+      restaurantCache.set(dish.restaurant_id, restaurant);
     }
 
-    if (params.spice_level && d.spice_level !== params.spice_level) continue;
-    if (qLower) {
-      const hay = `${d.name} ${r.name} ${r.cuisines.join(' ')} ${d.category} ${d.description}`.toLowerCase();
-      const tokens = qLower.split(/\s+/).filter((t) => t.length > 1);
-      if (!tokens.every((t) => hay.includes(t))) continue;
-    }
-
-    const eta = calculateEta(d.prep_time_minutes, r.latitude, r.longitude, coords.lat, coords.lng);
-    if (params.max_eta_minutes !== undefined && eta.eta_min_minutes > params.max_eta_minutes) {
+    if (
+      params.spice_level &&
+      dish.spice_level !== params.spice_level
+    ) {
       continue;
     }
-    const estimatedTotal = estimateDishTotalPaise(d.price_paise, r, eta.distance_km, 1);
-    if (params.max_total_paise !== undefined && estimatedTotal > params.max_total_paise) {
+
+    if (qLower) {
+      const hay =
+        `${dish.name} ${restaurant.name} ${restaurant.cuisines.join(' ')} ` +
+        `${dish.category} ${dish.description}`.toLowerCase();
+
+      const tokens = qLower
+        .split(/\s+/)
+        .filter((token) => token.length > 1);
+
+      if (!tokens.every((token) => hay.includes(token))) {
+        continue;
+      }
+    }
+
+    const eta = calculateEta(
+      dish.prep_time_minutes,
+      restaurant.latitude,
+      restaurant.longitude,
+      coords.lat,
+      coords.lng,
+    );
+
+    if (
+      params.max_eta_minutes !== undefined &&
+      eta.eta_min_minutes > params.max_eta_minutes
+    ) {
+      continue;
+    }
+
+    const estimatedTotal = estimateDishTotalPaise(
+      dish.price_paise,
+      restaurant,
+      eta.distance_km,
+      1,
+    );
+
+    if (
+      params.max_total_paise !== undefined &&
+      estimatedTotal > params.max_total_paise
+    ) {
       continue;
     }
 
     const violations = validateDishForProfile(
-      { diet: effectiveDiet, allergens: effectiveAllergens },
-      d
+      {
+        diet: effectiveDiet,
+        allergens: effectiveAllergens,
+      },
+      dish,
     );
-    if (!r.is_open) {
+
+    if (!restaurant.is_open) {
       violations.unshift({
         code: 'RESTAURANT_CLOSED',
-        message: `${r.name} is currently closed.`,
+        message: `${restaurant.name} is currently closed.`,
       });
     }
 
     results.push({
-      ...d,
-      description: sanitizeUntrustedText(d.description),
-      restaurant_name: r.name,
-      restaurant_is_open: r.is_open,
+      ...dish,
+      description: sanitizeUntrustedText(dish.description),
+      restaurant_name: restaurant.name,
+      restaurant_is_open: restaurant.is_open,
       eta,
       estimated_total_paise: estimatedTotal,
       eligible: violations.length === 0,
       rejection_reasons: violations.map((v) => v.message),
-      untrusted_content_flagged: containsPromptInjectionSignal(d.description),
+      untrusted_content_flagged: containsPromptInjectionSignal(
+        dish.description,
+      ),
     });
 
-    if (results.length >= (params.limit ?? 30)) break;
+    if (results.length >= (params.limit ?? 30)) {
+      break;
+    }
   }
 
   return results;

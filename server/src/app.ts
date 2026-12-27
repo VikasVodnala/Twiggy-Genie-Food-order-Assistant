@@ -1,4 +1,5 @@
-import type { DatabaseSync } from 'node:sqlite';
+
+import type { Pool } from 'pg';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'node:path';
@@ -49,6 +50,17 @@ interface AuthedRequest extends Request {
   rawToken?: string;
 }
 
+type AsyncHandler = (
+  req: Request,
+  res: Response
+) => Promise<void> | void;
+
+function asyncHandler(handler: AsyncHandler) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(handler(req, res)).catch(next);
+  };
+}
+
 function paramId(value: string | string[] | undefined): string {
   return Array.isArray(value) ? value[0] : (value ?? '');
 }
@@ -61,41 +73,70 @@ function extractBearer(req: Request): string | undefined {
   return undefined;
 }
 
-export function createApp(db: DatabaseSync) {
+function authOf(req: Request): AuthContext {
+  const auth = (req as AuthedRequest).auth;
+  if (!auth) {
+    throw new DomainError('Authentication required', 'UNAUTHORIZED', 401);
+  }
+  return auth;
+}
+
+export function createApp(db: Pool) {
   const app = express();
+
   app.use(
     cors({
-      origin: [config.webOrigin, 'http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:4000'],
+      origin: [
+        config.webOrigin,
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:4000',
+      ],
       credentials: true,
     })
   );
+
   app.use(express.json({ limit: '1mb' }));
 
-  const requireAuth = (req: AuthedRequest, _res: Response, next: NextFunction) => {
-    try {
+  // ── Authentication middleware ──────────────────────────────
+
+  const requireAuth = (
+    req: AuthedRequest,
+    _res: Response,
+    next: NextFunction
+  ): void => {
+    void (async () => {
       const token = extractBearer(req);
       req.rawToken = token;
-      req.auth = authenticateBearerToken(db, token);
+      req.auth = await authenticateBearerToken(db, token);
       next();
-    } catch (err) {
-      next(err);
-    }
+    })().catch(next);
   };
 
-  const optionalAuth = (req: AuthedRequest, _res: Response, next: NextFunction) => {
-    const token = extractBearer(req);
-    if (token) {
-      try {
-        req.rawToken = token;
-        req.auth = authenticateBearerToken(db, token);
-      } catch {
-        // leave unauthenticated for public catalogue browsing
+  const optionalAuth = (
+    req: AuthedRequest,
+    _res: Response,
+    next: NextFunction
+  ): void => {
+    void (async () => {
+      const token = extractBearer(req);
+
+      if (token) {
+        try {
+          req.rawToken = token;
+          req.auth = await authenticateBearerToken(db, token);
+        } catch {
+          // Public catalogue browsing remains available.
+          req.auth = undefined;
+        }
       }
-    }
-    next();
+
+      next();
+    })().catch(next);
   };
 
-  // ── Health & Metadata ───────────────────────────────────────
+  // ── Health & Metadata ──────────────────────────────────────
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -108,19 +149,26 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  // ── Streamable HTTP MCP Endpoint ────────────────────────────
-  app.post('/mcp', (req, res) => {
-    void handleMcpHttpRequest(db, req, res);
+  // ── Streamable HTTP MCP Endpoint ───────────────────────────
+
+  app.post('/mcp', (req, res, next) => {
+    void handleMcpHttpRequest(db, req, res).catch(next);
   });
+
   app.get('/mcp', (_req, res) => {
     res.status(405).json({
       jsonrpc: '2.0',
-      error: { code: -32000, message: 'Method not allowed. Use POST /mcp with Authorization: Bearer <token>.' },
+      error: {
+        code: -32000,
+        message:
+          'Method not allowed. Use POST /mcp with Authorization: Bearer <token>.',
+      },
       id: null,
     });
   });
 
-  // ── Evaluation Token Endpoint (required contract) ───────────
+  // ── Evaluation Token Endpoint ──────────────────────────────
+
   const evalTokenSchema = z.object({
     diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']),
     allergens: z.array(z.string()).default([]),
@@ -128,18 +176,18 @@ export function createApp(db: DatabaseSync) {
     budget: z.number().int().positive().max(100000),
   });
 
-  app.post('/api/eval/token', (req, res, next) => {
-    try {
+  app.post(
+    '/api/eval/token',
+    asyncHandler(async (req, res) => {
       const parsed = evalTokenSchema.parse(req.body);
-      const { token } = createEvalToken(db, parsed);
-      // NEVER log the raw token!
-      res.status(201).json({ token });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const result = await createEvalToken(db, parsed);
+      // NEVER log the raw token.
+      res.status(201).json({ token: result.token });
+    })
+  );
 
-  // ── Auth Routes ─────────────────────────────────────────────
+  // ── Auth Routes ────────────────────────────────────────────
+
   const signupSchema = z.object({
     name: z.string().min(2).max(80),
     email: z.string().email(),
@@ -161,33 +209,42 @@ export function createApp(db: DatabaseSync) {
       .optional(),
   });
 
-  app.post('/api/auth/signup', (req, res, next) => {
-    try {
+  app.post(
+    '/api/auth/signup',
+    asyncHandler(async (req, res) => {
       const parsed = signupSchema.parse(req.body);
-      const result = signupUser(db, parsed);
+      const result = await signupUser(db, parsed);
       res.status(201).json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  app.post('/api/auth/login', (req, res, next) => {
-    try {
-      const parsed = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(req.body);
-      const result = loginUser(db, parsed.email, parsed.password);
+  app.post(
+    '/api/auth/login',
+    asyncHandler(async (req, res) => {
+      const parsed = z
+        .object({
+          email: z.string().email(),
+          password: z.string().min(1),
+        })
+        .parse(req.body);
+
+      const result = await loginUser(db, parsed.email, parsed.password);
       res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-    if (req.rawToken) revokeToken(db, req.rawToken);
-    res.json({ ok: true });
-  });
+  app.post(
+    '/api/auth/logout',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const token = (req as AuthedRequest).rawToken;
+      if (token) await revokeToken(db, token);
+      res.json({ ok: true });
+    })
+  );
 
-  app.get('/api/me', requireAuth, (req: AuthedRequest, res) => {
-    res.json(req.auth);
+  app.get('/api/me', requireAuth, (req, res) => {
+    res.json((req as AuthedRequest).auth);
   });
 
   const updateProfileSchema = z.object({
@@ -198,15 +255,17 @@ export function createApp(db: DatabaseSync) {
     default_budget_paise: z.number().int().positive().max(2000000).optional(),
   });
 
-  app.patch('/api/me/profile', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  app.patch(
+    '/api/me/profile',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = updateProfileSchema.parse(req.body);
-      const updated = updateProfile(db, req.auth!.user.id, parsed);
-      res.json({ auth: updated, cart: viewCart(db, updated) });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const auth = authOf(req);
+      const updated = await updateProfile(db, auth.user.id, parsed);
+      const cart = await viewCart(db, updated);
+      res.json({ auth: updated, cart });
+    })
+  );
 
   const addressSchema = z.object({
     label: z.string().min(1).max(40),
@@ -219,107 +278,146 @@ export function createApp(db: DatabaseSync) {
     is_default: z.boolean().optional(),
   });
 
-  app.post('/api/me/addresses', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  app.post(
+    '/api/me/addresses',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = addressSchema.parse(req.body);
-      const address = addAddress(db, req.auth!.user.id, parsed);
+      const auth = authOf(req);
+      const address = await addAddress(db, auth.user.id, parsed);
       res.status(201).json({ address });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  // ── Catalogue Routes (server-backed filtering & ETA) ────────
-  app.get('/api/restaurants', optionalAuth, (req: AuthedRequest, res, next) => {
-    try {
+  // ── Catalogue Routes ────────────────────────────────────────
+
+  app.get(
+    '/api/restaurants',
+    optionalAuth,
+    asyncHandler(async (req, res) => {
       const q = req.query;
+
       const excludeAllergens =
-        typeof q.exclude_allergens === 'string' && q.exclude_allergens.trim().length > 0
+        typeof q.exclude_allergens === 'string' &&
+        q.exclude_allergens.trim().length > 0
           ? q.exclude_allergens.split(',').map((s) => s.trim())
           : undefined;
 
-      const result = searchRestaurants(db, req.auth ?? null, {
+      const result = await searchRestaurants(db, (req as AuthedRequest).auth ?? null, {
         query: typeof q.query === 'string' ? q.query : undefined,
         city: typeof q.city === 'string' ? q.city : undefined,
         cuisine: typeof q.cuisine === 'string' ? q.cuisine : undefined,
-        diet: typeof q.diet === 'string' && ['veg', 'jain', 'eggetarian', 'nonveg'].includes(q.diet)
-          ? (q.diet as DietType)
+        diet:
+          typeof q.diet === 'string' &&
+          ['veg', 'jain', 'eggetarian', 'nonveg'].includes(q.diet)
+            ? (q.diet as DietType)
+            : undefined,
+        spice_level:
+          typeof q.spice_level === 'string' &&
+          ['mild', 'medium', 'hot'].includes(q.spice_level)
+            ? (q.spice_level as SpiceLevel)
+            : undefined,
+        max_price_paise: q.max_price_paise
+          ? Number(q.max_price_paise)
           : undefined,
-        spice_level: typeof q.spice_level === 'string' && ['mild', 'medium', 'hot'].includes(q.spice_level)
-          ? (q.spice_level as SpiceLevel)
-          : undefined,
-        max_price_paise: q.max_price_paise ? Number(q.max_price_paise) : undefined,
         min_rating: q.min_rating ? Number(q.min_rating) : undefined,
-        max_eta_minutes: q.max_eta_minutes ? Number(q.max_eta_minutes) : undefined,
+        max_eta_minutes: q.max_eta_minutes
+          ? Number(q.max_eta_minutes)
+          : undefined,
         open_now: q.open_now === 'true',
         exclude_allergens: excludeAllergens,
         sort:
-          typeof q.sort === 'string' && ['rating', 'eta', 'price_low', 'name'].includes(q.sort)
+          typeof q.sort === 'string' &&
+          ['rating', 'eta', 'price_low', 'name'].includes(q.sort)
             ? (q.sort as 'rating' | 'eta' | 'price_low' | 'name')
             : undefined,
       });
 
       res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  app.get('/api/restaurants/:id', optionalAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(getRestaurantById(db, paramId(req.params.id)));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.get(
+    '/api/restaurants/:id',
+    optionalAuth,
+    asyncHandler(async (req, res) => {
+      const restaurant = await getRestaurantById(db, paramId(req.params.id));
+      res.json(restaurant);
+    })
+  );
 
-  app.get('/api/restaurants/:id/menu', optionalAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const result = getRestaurantMenu(db, req.auth ?? null, paramId(req.params.id), {
-        category: typeof req.query.category === 'string' ? req.query.category : undefined,
-        query: typeof req.query.query === 'string' ? req.query.query : undefined,
-      });
+  app.get(
+    '/api/restaurants/:id/menu',
+    optionalAuth,
+    asyncHandler(async (req, res) => {
+      const result = await getRestaurantMenu(
+        db,
+        (req as AuthedRequest).auth ?? null,
+        paramId(req.params.id),
+        {
+          category:
+            typeof req.query.category === 'string'
+              ? req.query.category
+              : undefined,
+          query:
+            typeof req.query.query === 'string'
+              ? req.query.query
+              : undefined,
+        }
+      );
+
       res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  app.get('/api/dishes', optionalAuth, (req: AuthedRequest, res, next) => {
-    try {
+  app.get(
+    '/api/dishes',
+    optionalAuth,
+    asyncHandler(async (req, res) => {
       const q = req.query;
-      const dishes = searchDishes(db, req.auth ?? null, {
+
+      const dishes = await searchDishes(db, (req as AuthedRequest).auth ?? null, {
         query: typeof q.query === 'string' ? q.query : undefined,
         city: typeof q.city === 'string' ? q.city : undefined,
-        diet: typeof q.diet === 'string' && ['veg', 'jain', 'eggetarian', 'nonveg'].includes(q.diet)
-          ? (q.diet as DietType)
+        diet:
+          typeof q.diet === 'string' &&
+          ['veg', 'jain', 'eggetarian', 'nonveg'].includes(q.diet)
+            ? (q.diet as DietType)
+            : undefined,
+        spice_level:
+          typeof q.spice_level === 'string' &&
+          ['mild', 'medium', 'hot'].includes(q.spice_level)
+            ? (q.spice_level as SpiceLevel)
+            : undefined,
+        max_total_paise: q.max_total_paise
+          ? Number(q.max_total_paise)
           : undefined,
-        spice_level: typeof q.spice_level === 'string' && ['mild', 'medium', 'hot'].includes(q.spice_level)
-          ? (q.spice_level as SpiceLevel)
+        max_eta_minutes: q.max_eta_minutes
+          ? Number(q.max_eta_minutes)
           : undefined,
-        max_total_paise: q.max_total_paise ? Number(q.max_total_paise) : undefined,
-        max_eta_minutes: q.max_eta_minutes ? Number(q.max_eta_minutes) : undefined,
         popular_only: q.popular === 'true',
         open_now: q.open_now === 'true',
         limit: q.limit ? Math.min(50, Number(q.limit)) : 24,
       });
+
       res.json({ dishes });
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
   // ── Shared Cart Routes ──────────────────────────────────────
-  app.get('/api/cart', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(viewCart(db, req.auth!));
-    } catch (err) {
-      next(err);
-    }
-  });
 
-  app.post('/api/cart/items', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  app.get(
+    '/api/cart',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      res.json(await viewCart(db, authOf(req)));
+    })
+  );
+
+  app.post(
+    '/api/cart/items',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = z
         .object({
           dish_id: z.string().min(1),
@@ -327,54 +425,74 @@ export function createApp(db: DatabaseSync) {
           replace_restaurant: z.boolean().optional(),
         })
         .parse(req.body);
-      res.status(201).json(addToCart(db, req.auth!, parsed));
-    } catch (err) {
-      next(err);
-    }
-  });
 
-  app.patch('/api/cart/items/:id', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const parsed = z.object({ quantity: z.number().int().min(0).max(20) }).parse(req.body);
-      res.json(updateCartItemQuantity(db, req.auth!, paramId(req.params.id), parsed.quantity));
-    } catch (err) {
-      next(err);
-    }
-  });
+      const result = await addToCart(db, authOf(req), parsed);
+      res.status(201).json(result);
+    })
+  );
 
-  app.delete('/api/cart/items/:id', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(removeCartItem(db, req.auth!, paramId(req.params.id)));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.patch(
+    '/api/cart/items/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const parsed = z
+        .object({ quantity: z.number().int().min(0).max(20) })
+        .parse(req.body);
 
-  app.delete('/api/cart', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(clearCart(db, req.auth!));
-    } catch (err) {
-      next(err);
-    }
-  });
+      const result = await updateCartItemQuantity(
+        db,
+        authOf(req),
+        paramId(req.params.id),
+        parsed.quantity
+      );
+
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    '/api/cart/items/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const result = await removeCartItem(
+        db,
+        authOf(req),
+        paramId(req.params.id)
+      );
+
+      res.json(result);
+    })
+  );
+
+  app.delete(
+    '/api/cart',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      res.json(await clearCart(db, authOf(req)));
+    })
+  );
 
   // ── Orders & Trust Boundary Routes ──────────────────────────
-  app.post('/api/orders/preview', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+
+  app.post(
+    '/api/orders/preview',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = z
         .object({
           address_id: z.string().optional(),
           enforce_budget: z.boolean().optional(),
         })
         .parse(req.body ?? {});
-      res.json(previewOrder(db, req.auth!, parsed));
-    } catch (err) {
-      next(err);
-    }
-  });
 
-  app.post('/api/orders', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+      res.json(await previewOrder(db, authOf(req), parsed));
+    })
+  );
+
+  app.post(
+    '/api/orders',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = z
         .object({
           confirmation_id: z.string().min(1),
@@ -382,94 +500,140 @@ export function createApp(db: DatabaseSync) {
           high_value_confirmed: z.boolean().optional(),
         })
         .parse(req.body);
-      res.status(201).json(placeOrder(db, req.auth!, parsed));
-    } catch (err) {
-      next(err);
-    }
-  });
 
-  app.get('/api/orders', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json({ orders: listUserOrders(db, req.auth!) });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const result = await placeOrder(db, authOf(req), parsed);
+      res.status(201).json(result);
+    })
+  );
 
-  app.get('/api/orders/:id', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(getOrderById(db, req.auth!, paramId(req.params.id)));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.get(
+    '/api/orders',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      res.json({ orders: await listUserOrders(db, authOf(req)) });
+    })
+  );
 
-  app.post('/api/orders/:id/cancel', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      const parsed = z.object({ reason: z.string().max(240).optional() }).parse(req.body ?? {});
-      res.json(cancelOrder(db, req.auth!, paramId(req.params.id), parsed.reason));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.get(
+    '/api/orders/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      res.json(
+        await getOrderById(db, authOf(req), paramId(req.params.id))
+      );
+    })
+  );
 
-  // SSE live order lifecycle updates
-  app.get('/api/orders/:id/events', (req, res) => {
-    const orderId = paramId(req.params.id);
-    const token =
-      extractBearer(req) ?? (typeof req.query.token === 'string' ? req.query.token : undefined);
-    let auth: AuthContext;
-    try {
-      auth = authenticateBearerToken(db, token);
-      // Verify ownership immediately
-      getOrderById(db, auth, orderId);
-    } catch (err) {
-      const status = err instanceof DomainError ? err.statusCode : 401;
-      res.status(status).json({ error: err instanceof Error ? err.message : 'Unauthorized' });
-      return;
-    }
+  app.post(
+    '/api/orders/:id/cancel',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const parsed = z
+        .object({ reason: z.string().max(240).optional() })
+        .parse(req.body ?? {});
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
+      const result = await cancelOrder(
+        db,
+        authOf(req),
+        paramId(req.params.id),
+        parsed.reason
+      );
 
-    const sendSnapshot = () => {
+      res.json(result);
+    })
+  );
+
+  // ── SSE live order lifecycle updates ────────────────────────
+
+  app.get(
+    '/api/orders/:id/events',
+    asyncHandler(async (req, res) => {
+      const orderId = paramId(req.params.id);
+      const token =
+        extractBearer(req) ??
+        (typeof req.query.token === 'string' ? req.query.token : undefined);
+
+      let auth: AuthContext;
+
       try {
-        const order = getOrderById(db, auth, orderId);
-        res.write(`data: ${JSON.stringify(order)}\n\n`);
-      } catch {
-        // ignore if closed
+        auth = await authenticateBearerToken(db, token);
+        // Verify ownership before opening the stream.
+        await getOrderById(db, auth, orderId);
+      } catch (err) {
+        const status = err instanceof DomainError ? err.statusCode : 401;
+        res.status(status).json({
+          error: err instanceof Error ? err.message : 'Unauthorized',
+        });
+        return;
       }
-    };
 
-    sendSnapshot();
-    const channel = `order:${orderId}`;
-    const listener = () => sendSnapshot();
-    orderEvents.on(channel, listener);
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
 
-    const keepAlive = setInterval(() => {
-      res.write(': keepalive\n\n');
-    }, 15000);
+      let closed = false;
 
-    req.on('close', () => {
-      clearInterval(keepAlive);
-      orderEvents.off(channel, listener);
-    });
-  });
+      const sendSnapshot = async (): Promise<void> => {
+        if (closed) return;
+
+        try {
+          const order = await getOrderById(db, auth, orderId);
+          if (!closed) {
+            res.write(`data: ${JSON.stringify(order)}\n\n`);
+          }
+        } catch {
+          // Ignore failures after the client disconnects.
+        }
+      };
+
+      await sendSnapshot();
+
+      const channel = `order:${orderId}`;
+      const listener = () => {
+        void sendSnapshot();
+      };
+
+      orderEvents.on(channel, listener);
+
+      const keepAlive = setInterval(() => {
+        if (!closed) res.write(': keepalive\n\n');
+      }, 15000);
+
+      req.on('close', () => {
+        closed = true;
+        clearInterval(keepAlive);
+        orderEvents.off(channel, listener);
+      });
+    })
+  );
 
   // ── Genie AI Workspace Routes ───────────────────────────────
-  app.get('/api/genie/conversations', requireAuth, (req: AuthedRequest, res) => {
-    res.json({ conversations: listConversations(db, req.auth!.user.id) });
-  });
 
-  app.get('/api/genie/conversations/:id', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
-      res.json(getConversationWithMessages(db, req.auth!.user.id, paramId(req.params.id)));
-    } catch (err) {
-      next(err);
-    }
-  });
+  app.get(
+    '/api/genie/conversations',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const auth = authOf(req);
+      const conversations = await listConversations(db, auth.user.id);
+      res.json({ conversations });
+    })
+  );
+
+  app.get(
+    '/api/genie/conversations/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const auth = authOf(req);
+      const conversation = await getConversationWithMessages(
+        db,
+        auth.user.id,
+        paramId(req.params.id)
+      );
+
+      res.json(conversation);
+    })
+  );
 
   const genieChatSchema = z.object({
     message: z.string().min(1).max(1000),
@@ -477,22 +641,30 @@ export function createApp(db: DatabaseSync) {
     action: z.enum(['confirm_order', 'confirm_high_value', 'preview']).optional(),
   });
 
-  app.post('/api/genie/chat', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+  app.post(
+    '/api/genie/chat',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = genieChatSchema.parse(req.body);
-      const turn = runGenieTurn(db, req.auth!, parsed);
-      res.json({ ...turn, cart: viewCart(db, req.auth!) });
-    } catch (err) {
-      next(err);
-    }
-  });
+      const auth = authOf(req);
 
-  // SSE streaming chat endpoint (streams tool trace, reply tokens, and final structured payload)
-  app.post('/api/genie/chat/stream', requireAuth, (req: AuthedRequest, res, next) => {
-    try {
+      const turn = await runGenieTurn(db, auth, parsed);
+      const cart = await viewCart(db, auth);
+
+      res.json({ ...turn, cart });
+    })
+  );
+
+  // SSE streaming chat endpoint.
+  app.post(
+    '/api/genie/chat/stream',
+    requireAuth,
+    asyncHandler(async (req, res) => {
       const parsed = genieChatSchema.parse(req.body);
-      const turn = runGenieTurn(db, req.auth!, parsed);
-      const cart = viewCart(db, req.auth!);
+      const auth = authOf(req);
+
+      const turn = await runGenieTurn(db, auth, parsed);
+      const cart = await viewCart(db, auth);
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
@@ -500,56 +672,70 @@ export function createApp(db: DatabaseSync) {
       res.flushHeaders?.();
 
       const writeEvent = (event: string, data: unknown) => {
-        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        res.write(
+          `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+        );
       };
 
-      // Emit tool trace step by step
       for (const entry of turn.tool_trace) {
         writeEvent('trace', entry);
       }
 
-      // Emit final turn payload cleanly (fast progressive rendering without layout shift)
       writeEvent('result', { ...turn, cart });
       writeEvent('done', { ok: true });
       res.end();
-    } catch (err) {
-      next(err);
-    }
-  });
+    })
+  );
 
-  // Serve built frontend in production if present
+  // ── Serve built frontend in production ──────────────────────
+
   const webDistDir = path.join(config.repoRoot, 'web/dist');
+
   if (fs.existsSync(webDistDir)) {
     app.use(express.static(webDistDir));
+
     app.get(/^(?!\/api\/|\/mcp).*/, (_req, res) => {
       res.sendFile(path.join(webDistDir, 'index.html'));
     });
   }
 
   // ── Error Handler ───────────────────────────────────────────
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof DomainError) {
-      res.status(err.statusCode).json({
-        error: err.message,
-        code: err.code,
-        details: err.details ?? null,
+
+  app.use(
+    (
+      err: unknown,
+      _req: Request,
+      res: Response,
+      _next: NextFunction
+    ) => {
+      if (err instanceof DomainError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          code: err.code,
+          details: err.details ?? null,
+        });
+        return;
+      }
+
+      if (err instanceof z.ZodError) {
+        res.status(400).json({
+          error: err.issues
+            .map((i) => `${i.path.join('.')}: ${i.message}`)
+            .join('; '),
+          code: 'BAD_REQUEST',
+          details: err.issues,
+        });
+        return;
+      }
+
+      console.error('[api] unhandled error:', err);
+
+      res.status(500).json({
+        error: 'Internal server error',
+        code: 'INTERNAL_ERROR',
       });
-      return;
     }
-    if (err instanceof z.ZodError) {
-      res.status(400).json({
-        error: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
-        code: 'BAD_REQUEST',
-        details: err.issues,
-      });
-      return;
-    }
-    console.error('[api] unhandled error:', err);
-    res.status(500).json({
-      error: 'Internal server error',
-      code: 'INTERNAL_ERROR',
-    });
-  });
+  );
 
   return app;
 }

@@ -1,10 +1,12 @@
-import type { DatabaseSync } from 'node:sqlite';
+
+import type { Pool } from 'pg';
 import { config } from '../config.js';
 import { getNextSimulatedStatus } from '../policies/sanitization-and-lifecycle.js';
 import type { OrderStatus } from '../types.js';
 import { transitionOrderStatus } from './order-service.js';
 
 let simulatorTimer: NodeJS.Timeout | null = null;
+let tickRunning = false;
 
 const STATUS_NOTES: Record<string, string> = {
   ACCEPTED: 'Simulated restaurant confirmed your order',
@@ -13,42 +15,67 @@ const STATUS_NOTES: Record<string, string> = {
   DELIVERED: 'Simulated order marked as delivered',
 };
 
-export function runSimulatorTick(db: DatabaseSync): number {
-  const activeOrders = db
-    .prepare(`
+export async function runSimulatorTick(db: Pool): Promise<number> {
+  if (tickRunning) return 0;
+
+  tickRunning = true;
+
+  try {
+    const result = await db.query<{
+      id: string;
+      status: OrderStatus;
+      updated_at: string | Date;
+    }>(`
       SELECT id, status, updated_at
       FROM orders
-      WHERE status IN ('PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY')
-    `)
-    .all() as Array<{ id: string; status: OrderStatus; updated_at: string }>;
+      WHERE status IN (
+        'PLACED',
+        'ACCEPTED',
+        'PREPARING',
+        'OUT_FOR_DELIVERY'
+      )
+      ORDER BY updated_at ASC
+    `);
 
-  let advanced = 0;
-  const nowMs = Date.now();
-  const minDwellMs = Math.max(4000, config.simulatorTickMs - 1000);
+    let advanced = 0;
+    const nowMs = Date.now();
+    const minDwellMs = Math.max(4000, config.simulatorTickMs - 1000);
 
-  for (const ord of activeOrders) {
-    const elapsed = nowMs - new Date(ord.updated_at).getTime();
-    if (elapsed < minDwellMs) continue;
+    for (const order of result.rows) {
+      const elapsed =
+        nowMs - new Date(order.updated_at).getTime();
 
-    const next = getNextSimulatedStatus(ord.status);
-    if (!next) continue;
+      if (elapsed < minDwellMs) continue;
 
-    const ok = transitionOrderStatus(db, ord.id, next, 'order_simulator', STATUS_NOTES[next]);
-    if (ok) advanced++;
+      const next = getNextSimulatedStatus(order.status);
+      if (!next) continue;
+
+      const ok = await transitionOrderStatus(
+        db,
+        order.id,
+        next,
+        'order_simulator',
+        STATUS_NOTES[next]
+      );
+
+      if (ok) advanced++;
+    }
+
+    return advanced;
+  } finally {
+    tickRunning = false;
   }
-
-  return advanced;
 }
 
-export function startOrderSimulator(db: DatabaseSync): void {
+export function startOrderSimulator(db: Pool): void {
   if (!config.simulatorEnabled || simulatorTimer) return;
+
   simulatorTimer = setInterval(() => {
-    try {
-      runSimulatorTick(db);
-    } catch (err) {
-      console.error('[simulator] tick error:', err);
-    }
+    void runSimulatorTick(db).catch((error: unknown) => {
+      console.error('[simulator] tick error:', error);
+    });
   }, config.simulatorTickMs);
+
   simulatorTimer.unref?.();
 }
 
