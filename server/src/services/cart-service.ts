@@ -6,7 +6,12 @@ import {
   calculatePricingBreakdown,
 } from '../policies/budget-eta-policy.js';
 import { validateDishForProfile } from '../policies/diet-allergen-policy.js';
-import type { AuthContext, CartItemView, CartView, PolicyViolation } from '../types.js';
+import type {
+  AuthContext,
+  CartItemView,
+  CartView,
+  PolicyViolation,
+} from '../types.js';
 import { randomId } from '../utils/crypto.js';
 import { DomainError } from '../utils/errors.js';
 import { runInTransaction } from '../database/db.js';
@@ -21,12 +26,17 @@ interface CartRow {
   updated_at: string;
 }
 
-async function ensureCartRow(db: DbConnection, userId: string): Promise<CartRow> {
+async function ensureCartRow(
+  db: DbConnection,
+  userId: string
+): Promise<CartRow> {
   const now = new Date().toISOString();
 
   await db.query(
     `
-      INSERT INTO carts (id, user_id, restaurant_id, version, status, created_at, updated_at)
+      INSERT INTO carts (
+        id, user_id, restaurant_id, version, status, created_at, updated_at
+      )
       VALUES ($1, $2, NULL, 1, 'active', $3, $3)
       ON CONFLICT (user_id) DO NOTHING
     `,
@@ -39,13 +49,17 @@ async function ensureCartRow(db: DbConnection, userId: string): Promise<CartRow>
       FROM carts
       WHERE user_id = $1
       LIMIT 1
-      ${'FOR UPDATE'}
+      FOR UPDATE
     `,
     [userId]
   );
 
   if (!result.rows[0]) {
-    throw new DomainError(500, 'CART_CREATE_FAILED', 'Unable to create or load your cart.');
+    throw new DomainError(
+      500,
+      'CART_CREATE_FAILED',
+      'Unable to create or load your cart.'
+    );
   }
 
   return result.rows[0];
@@ -66,7 +80,7 @@ async function invalidateOpenConfirmationsForCart(
 }
 
 export async function viewCart(
-  db: Pool,
+  db: DbConnection,
   auth: AuthContext,
   addressId?: string
 ): Promise<CartView> {
@@ -111,6 +125,7 @@ export async function viewCart(
   }
 
   const restaurant = await getRestaurantById(db, cart.restaurant_id);
+
   const address = addressId
     ? auth.addresses.find((a) => a.id === addressId) ?? auth.defaultAddress
     : auth.defaultAddress;
@@ -134,14 +149,19 @@ export async function viewCart(
 
   for (const row of itemRows) {
     const dish = await getDishById(db, row.dish_id);
+
     const dishViolations = validateDishForProfile(
-      { diet: auth.profile.diet, allergens: auth.profile.allergens },
+      {
+        diet: auth.profile.diet,
+        allergens: auth.profile.allergens,
+      },
       dish
     );
 
     violations.push(...dishViolations);
 
     const lineTotal = dish.price_paise * row.quantity;
+
     subtotalPaise += lineTotal;
     itemCount += row.quantity;
     maxPrep = Math.max(maxPrep, dish.prep_time_minutes);
@@ -185,7 +205,12 @@ export async function viewCart(
   if (subtotalPaise < restaurant.min_order_paise) {
     violations.push({
       code: 'MINIMUM_ORDER_NOT_MET',
-      message: `Minimum order for ${restaurant.name} is ₹${(restaurant.min_order_paise / 100).toFixed(0)}. Add ₹${((restaurant.min_order_paise - subtotalPaise) / 100).toFixed(0)} more.`,
+      message: `Minimum order for ${restaurant.name} is ₹${(
+        restaurant.min_order_paise / 100
+      ).toFixed(0)}. Add ₹${(
+        (restaurant.min_order_paise - subtotalPaise) /
+        100
+      ).toFixed(0)} more.`,
     });
   }
 
@@ -215,11 +240,19 @@ export async function viewCart(
 export async function addToCart(
   db: Pool,
   auth: AuthContext,
-  input: { dish_id: string; quantity: number; replace_restaurant?: boolean }
+  input: {
+    dish_id: string;
+    quantity: number;
+    replace_restaurant?: boolean;
+  }
 ): Promise<CartView> {
   const quantity = Math.round(input.quantity);
 
-  if (!Number.isFinite(quantity) || quantity < 1 || quantity > MAX_ITEM_QUANTITY) {
+  if (
+    !Number.isFinite(quantity) ||
+    quantity < 1 ||
+    quantity > MAX_ITEM_QUANTITY
+  ) {
     throw new DomainError(
       400,
       'QUANTITY_INVALID',
@@ -238,17 +271,23 @@ export async function addToCart(
     );
   }
 
-  // Strict server-side dietary, allergen, and availability validation.
   const policyViolations = validateDishForProfile(
-    { diet: auth.profile.diet, allergens: auth.profile.allergens },
+    {
+      diet: auth.profile.diet,
+      allergens: auth.profile.allergens,
+    },
     dish
   );
 
   if (policyViolations.length > 0) {
     const primary = policyViolations[0];
-    throw new DomainError(400, primary.code, primary.message, {
-      violations: policyViolations,
-    });
+
+    throw new DomainError(
+      400,
+      primary.code,
+      primary.message,
+      { violations: policyViolations }
+    );
   }
 
   await runInTransaction(db, async (client) => {
@@ -257,14 +296,22 @@ export async function addToCart(
 
     if (cart.restaurant_id && cart.restaurant_id !== restaurant.id) {
       const countResult = await client.query<{ cnt: string }>(
-        'SELECT COUNT(*)::text AS cnt FROM cart_items WHERE cart_id = $1',
+        `
+          SELECT COUNT(*)::text AS cnt
+          FROM cart_items
+          WHERE cart_id = $1
+        `,
         [cart.id]
       );
+
       const existingCount = Number(countResult.rows[0]?.cnt ?? 0);
 
       if (existingCount > 0) {
         if (!input.replace_restaurant) {
-          const currentRestaurant = await getRestaurantById(db, cart.restaurant_id);
+          const currentRestaurant = await getRestaurantById(
+            client,
+            cart.restaurant_id
+          );
 
           throw new DomainError(
             409,
@@ -277,7 +324,10 @@ export async function addToCart(
           );
         }
 
-        await client.query('DELETE FROM cart_items WHERE cart_id = $1', [cart.id]);
+        await client.query(
+          'DELETE FROM cart_items WHERE cart_id = $1',
+          [cart.id]
+        );
       }
     }
 
@@ -310,7 +360,9 @@ export async function addToCart(
       await client.query(
         `
           UPDATE cart_items
-          SET quantity = $1, unit_price_snapshot_paise = $2, updated_at = $3
+          SET quantity = $1,
+              unit_price_snapshot_paise = $2,
+              updated_at = $3
           WHERE id = $4
         `,
         [nextQty, dish.price_paise, now, existingItem.id]
@@ -324,14 +376,23 @@ export async function addToCart(
           )
           VALUES ($1, $2, $3, $4, $5, $6, $6)
         `,
-        [randomId('ci'), cart.id, dish.id, quantity, dish.price_paise, now]
+        [
+          randomId('ci'),
+          cart.id,
+          dish.id,
+          quantity,
+          dish.price_paise,
+          now,
+        ]
       );
     }
 
     await client.query(
       `
         UPDATE carts
-        SET restaurant_id = $1, version = version + 1, updated_at = $2
+        SET restaurant_id = $1,
+            version = version + 1,
+            updated_at = $2
         WHERE id = $3
       `,
       [restaurant.id, now, cart.id]
@@ -359,7 +420,8 @@ export async function updateCartItemQuantity(
       `
         SELECT id, dish_id
         FROM cart_items
-        WHERE cart_id = $1 AND (id = $2 OR dish_id = $2)
+        WHERE cart_id = $1
+          AND (id = $2 OR dish_id = $2)
         LIMIT 1
       `,
       [cart.id, cartItemIdOrDishId]
@@ -368,16 +430,26 @@ export async function updateCartItemQuantity(
     const item = itemResult.rows[0];
 
     if (!item) {
-      throw new DomainError(404, 'NOT_FOUND', 'Cart item not found in your cart.');
+      throw new DomainError(
+        404,
+        'NOT_FOUND',
+        'Cart item not found in your cart.'
+      );
     }
 
     const now = new Date().toISOString();
     const nextQty = Math.round(quantity);
 
     if (nextQty <= 0) {
-      await client.query('DELETE FROM cart_items WHERE id = $1', [item.id]);
+      await client.query(
+        'DELETE FROM cart_items WHERE id = $1',
+        [item.id]
+      );
     } else {
-      if (!Number.isFinite(nextQty) || nextQty > MAX_ITEM_QUANTITY) {
+      if (
+        !Number.isFinite(nextQty) ||
+        nextQty > MAX_ITEM_QUANTITY
+      ) {
         throw new DomainError(
           400,
           'QUANTITY_INVALID',
@@ -386,21 +458,32 @@ export async function updateCartItemQuantity(
       }
 
       await client.query(
-        'UPDATE cart_items SET quantity = $1, updated_at = $2 WHERE id = $3',
+        `
+          UPDATE cart_items
+          SET quantity = $1, updated_at = $2
+          WHERE id = $3
+        `,
         [nextQty, now, item.id]
       );
     }
 
     const remainingResult = await client.query<{ cnt: string }>(
-      'SELECT COUNT(*)::text AS cnt FROM cart_items WHERE cart_id = $1',
+      `
+        SELECT COUNT(*)::text AS cnt
+        FROM cart_items
+        WHERE cart_id = $1
+      `,
       [cart.id]
     );
+
     const remaining = Number(remainingResult.rows[0]?.cnt ?? 0);
 
     await client.query(
       `
         UPDATE carts
-        SET restaurant_id = $1, version = version + 1, updated_at = $2
+        SET restaurant_id = $1,
+            version = version + 1,
+            updated_at = $2
         WHERE id = $3
       `,
       [remaining === 0 ? null : cart.restaurant_id, now, cart.id]
@@ -417,20 +500,33 @@ export async function removeCartItem(
   auth: AuthContext,
   cartItemIdOrDishId: string
 ): Promise<CartView> {
-  return updateCartItemQuantity(db, auth, cartItemIdOrDishId, 0);
+  return updateCartItemQuantity(
+    db,
+    auth,
+    cartItemIdOrDishId,
+    0
+  );
 }
 
-export async function clearCart(db: Pool, auth: AuthContext): Promise<CartView> {
+export async function clearCart(
+  db: Pool,
+  auth: AuthContext
+): Promise<CartView> {
   await runInTransaction(db, async (client) => {
     const cart = await ensureCartRow(client, auth.user.id);
     const now = new Date().toISOString();
 
-    await client.query('DELETE FROM cart_items WHERE cart_id = $1', [cart.id]);
+    await client.query(
+      'DELETE FROM cart_items WHERE cart_id = $1',
+      [cart.id]
+    );
 
     await client.query(
       `
         UPDATE carts
-        SET restaurant_id = NULL, version = version + 1, updated_at = $1
+        SET restaurant_id = NULL,
+            version = version + 1,
+            updated_at = $1
         WHERE id = $2
       `,
       [now, cart.id]
