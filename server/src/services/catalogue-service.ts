@@ -73,7 +73,6 @@ interface RawDishRow {
 
 function parseJson<T>(value: string | T, fallback: T): T {
   if (typeof value !== 'string') return value ?? fallback;
-
   try {
     return JSON.parse(value) as T;
   } catch {
