@@ -28,7 +28,7 @@ interface CartRow {
 
 async function ensureCartRow(
   db: DbConnection,
-  userId: string
+  userId: string,
 ): Promise<CartRow> {
   const now = new Date().toISOString();
 
@@ -40,7 +40,7 @@ async function ensureCartRow(
       VALUES ($1, $2, NULL, 1, 'active', $3, $3)
       ON CONFLICT (user_id) DO NOTHING
     `,
-    [randomId('cart'), userId, now]
+    [randomId('cart'), userId, now],
   );
 
   const result = await db.query<CartRow>(
@@ -51,15 +51,11 @@ async function ensureCartRow(
       LIMIT 1
       FOR UPDATE
     `,
-    [userId]
+    [userId],
   );
 
   if (!result.rows[0]) {
-    throw new DomainError(
-      500,
-      'CART_CREATE_FAILED',
-      'Unable to create or load your cart.'
-    );
+    throw new Error('Unable to create or load your cart.');
   }
 
   return result.rows[0];
@@ -67,7 +63,7 @@ async function ensureCartRow(
 
 async function invalidateOpenConfirmationsForCart(
   db: DbConnection,
-  cartId: string
+  cartId: string,
 ): Promise<void> {
   await db.query(
     `
@@ -75,14 +71,14 @@ async function invalidateOpenConfirmationsForCart(
       SET expires_at = $1
       WHERE cart_id = $2 AND consumed_at IS NULL
     `,
-    [new Date(Date.now() - 1000).toISOString(), cartId]
+    [new Date(Date.now() - 1000).toISOString(), cartId],
   );
 }
 
 export async function viewCart(
   db: DbConnection,
   auth: AuthContext,
-  addressId?: string
+  addressId?: string,
 ): Promise<CartView> {
   const cart = await ensureCartRow(db, auth.user.id);
 
@@ -98,7 +94,7 @@ export async function viewCart(
       WHERE cart_id = $1
       ORDER BY created_at ASC
     `,
-    [cart.id]
+    [cart.id],
   );
 
   const itemRows = itemResult.rows;
@@ -155,7 +151,7 @@ export async function viewCart(
         diet: auth.profile.diet,
         allergens: auth.profile.allergens,
       },
-      dish
+      dish,
     );
 
     violations.push(...dishViolations);
@@ -192,7 +188,7 @@ export async function viewCart(
     restaurant.latitude,
     restaurant.longitude,
     userLat,
-    userLng
+    userLng,
   );
 
   const pricing = calculatePricingBreakdown({
@@ -244,7 +240,7 @@ export async function addToCart(
     dish_id: string;
     quantity: number;
     replace_restaurant?: boolean;
-  }
+  },
 ): Promise<CartView> {
   const quantity = Math.round(input.quantity);
 
@@ -256,7 +252,7 @@ export async function addToCart(
     throw new DomainError(
       400,
       'QUANTITY_INVALID',
-      `Quantity must be an integer between 1 and ${MAX_ITEM_QUANTITY}.`
+      `Quantity must be an integer between 1 and ${MAX_ITEM_QUANTITY}.`,
     );
   }
 
@@ -267,7 +263,7 @@ export async function addToCart(
     throw new DomainError(
       400,
       'RESTAURANT_CLOSED',
-      `${restaurant.name} is currently closed and cannot accept new orders.`
+      `${restaurant.name} is currently closed and cannot accept new orders.`,
     );
   }
 
@@ -276,7 +272,7 @@ export async function addToCart(
       diet: auth.profile.diet,
       allergens: auth.profile.allergens,
     },
-    dish
+    dish,
   );
 
   if (policyViolations.length > 0) {
@@ -286,7 +282,7 @@ export async function addToCart(
       400,
       primary.code,
       primary.message,
-      { violations: policyViolations }
+      { violations: policyViolations },
     );
   }
 
@@ -301,7 +297,7 @@ export async function addToCart(
           FROM cart_items
           WHERE cart_id = $1
         `,
-        [cart.id]
+        [cart.id],
       );
 
       const existingCount = Number(countResult.rows[0]?.cnt ?? 0);
@@ -310,7 +306,7 @@ export async function addToCart(
         if (!input.replace_restaurant) {
           const currentRestaurant = await getRestaurantById(
             client,
-            cart.restaurant_id
+            cart.restaurant_id,
           );
 
           throw new DomainError(
@@ -320,13 +316,13 @@ export async function addToCart(
             {
               current_restaurant_id: currentRestaurant.id,
               current_restaurant_name: currentRestaurant.name,
-            }
+            },
           );
         }
 
         await client.query(
           'DELETE FROM cart_items WHERE cart_id = $1',
-          [cart.id]
+          [cart.id],
         );
       }
     }
@@ -341,7 +337,7 @@ export async function addToCart(
         WHERE cart_id = $1 AND dish_id = $2
         LIMIT 1
       `,
-      [cart.id, dish.id]
+      [cart.id, dish.id],
     );
 
     const existingItem = existingResult.rows[0];
@@ -353,7 +349,7 @@ export async function addToCart(
         throw new DomainError(
           400,
           'QUANTITY_INVALID',
-          `Maximum quantity per item is ${MAX_ITEM_QUANTITY}.`
+          `Maximum quantity per item is ${MAX_ITEM_QUANTITY}.`,
         );
       }
 
@@ -365,7 +361,7 @@ export async function addToCart(
               updated_at = $3
           WHERE id = $4
         `,
-        [nextQty, dish.price_paise, now, existingItem.id]
+        [nextQty, dish.price_paise, now, existingItem.id],
       );
     } else {
       await client.query(
@@ -383,7 +379,7 @@ export async function addToCart(
           quantity,
           dish.price_paise,
           now,
-        ]
+        ],
       );
     }
 
@@ -395,7 +391,7 @@ export async function addToCart(
             updated_at = $2
         WHERE id = $3
       `,
-      [restaurant.id, now, cart.id]
+      [restaurant.id, now, cart.id],
     );
 
     await invalidateOpenConfirmationsForCart(client, cart.id);
@@ -408,7 +404,7 @@ export async function updateCartItemQuantity(
   db: Pool,
   auth: AuthContext,
   cartItemIdOrDishId: string,
-  quantity: number
+  quantity: number,
 ): Promise<CartView> {
   await runInTransaction(db, async (client) => {
     const cart = await ensureCartRow(client, auth.user.id);
@@ -424,7 +420,7 @@ export async function updateCartItemQuantity(
           AND (id = $2 OR dish_id = $2)
         LIMIT 1
       `,
-      [cart.id, cartItemIdOrDishId]
+      [cart.id, cartItemIdOrDishId],
     );
 
     const item = itemResult.rows[0];
@@ -433,7 +429,7 @@ export async function updateCartItemQuantity(
       throw new DomainError(
         404,
         'NOT_FOUND',
-        'Cart item not found in your cart.'
+        'Cart item not found in your cart.',
       );
     }
 
@@ -443,7 +439,7 @@ export async function updateCartItemQuantity(
     if (nextQty <= 0) {
       await client.query(
         'DELETE FROM cart_items WHERE id = $1',
-        [item.id]
+        [item.id],
       );
     } else {
       if (
@@ -453,7 +449,7 @@ export async function updateCartItemQuantity(
         throw new DomainError(
           400,
           'QUANTITY_INVALID',
-          `Maximum quantity per item is ${MAX_ITEM_QUANTITY}.`
+          `Maximum quantity per item is ${MAX_ITEM_QUANTITY}.`,
         );
       }
 
@@ -463,7 +459,7 @@ export async function updateCartItemQuantity(
           SET quantity = $1, updated_at = $2
           WHERE id = $3
         `,
-        [nextQty, now, item.id]
+        [nextQty, now, item.id],
       );
     }
 
@@ -473,7 +469,7 @@ export async function updateCartItemQuantity(
         FROM cart_items
         WHERE cart_id = $1
       `,
-      [cart.id]
+      [cart.id],
     );
 
     const remaining = Number(remainingResult.rows[0]?.cnt ?? 0);
@@ -486,7 +482,7 @@ export async function updateCartItemQuantity(
             updated_at = $2
         WHERE id = $3
       `,
-      [remaining === 0 ? null : cart.restaurant_id, now, cart.id]
+      [remaining === 0 ? null : cart.restaurant_id, now, cart.id],
     );
 
     await invalidateOpenConfirmationsForCart(client, cart.id);
@@ -498,19 +494,19 @@ export async function updateCartItemQuantity(
 export async function removeCartItem(
   db: Pool,
   auth: AuthContext,
-  cartItemIdOrDishId: string
+  cartItemIdOrDishId: string,
 ): Promise<CartView> {
   return updateCartItemQuantity(
     db,
     auth,
     cartItemIdOrDishId,
-    0
+    0,
   );
 }
 
 export async function clearCart(
   db: Pool,
-  auth: AuthContext
+  auth: AuthContext,
 ): Promise<CartView> {
   await runInTransaction(db, async (client) => {
     const cart = await ensureCartRow(client, auth.user.id);
@@ -518,7 +514,7 @@ export async function clearCart(
 
     await client.query(
       'DELETE FROM cart_items WHERE cart_id = $1',
-      [cart.id]
+      [cart.id],
     );
 
     await client.query(
@@ -529,7 +525,7 @@ export async function clearCart(
             updated_at = $1
         WHERE id = $2
       `,
-      [now, cart.id]
+      [now, cart.id],
     );
 
     await invalidateOpenConfirmationsForCart(client, cart.id);
