@@ -1,7 +1,7 @@
 
 import type { Pool } from 'pg';
 import { SUPPORTED_CITIES } from '../config.js';
-import { normalizeAllergen, normalizeAllergenList } from '../policies/diet-allergen-policy.js';
+import { normalizeAllergenList } from '../policies/diet-allergen-policy.js';
 import { HIGH_VALUE_THRESHOLD_PAISE } from '../policies/budget-eta-policy.js';
 import type {
   AuthContext,
