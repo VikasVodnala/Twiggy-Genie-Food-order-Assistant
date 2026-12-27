@@ -4,7 +4,10 @@ import type { Pool, PoolClient } from 'pg';
 import { config } from '../config.js';
 import { runInTransaction } from '../database/db.js';
 import { HIGH_VALUE_THRESHOLD_PAISE } from '../policies/budget-eta-policy.js';
-import { canCancelOrder, isValidTransition } from '../policies/sanitization-and-lifecycle.js';
+import {
+  canCancelOrder,
+  isValidTransition,
+} from '../policies/sanitization-and-lifecycle.js';
 import type {
   AuthContext,
   OrderPreview,
@@ -69,7 +72,7 @@ interface RawOrderRow {
 }
 
 function parseAddress(value: string): OrderView['address'] {
-  return JSON.parse(value) as OrderView['address'];
+  return (typeof value === 'string' ? JSON.parse(value) : value) as OrderView['address'];
 }
 
 function createCartHash(
@@ -78,7 +81,11 @@ function createCartHash(
   addressId: string
 ): string {
   if (!cart.restaurant) {
-    throw new DomainError(400, 'CART_CHANGED', 'Your cart no longer has a restaurant selected.');
+    throw new DomainError(
+      400,
+      'CART_CHANGED',
+      'Your cart no longer has a restaurant selected.'
+    );
   }
 
   return computeCartSnapshotHash({
@@ -152,7 +159,6 @@ export async function previewOrder(
     cart.pricing.total_paise > HIGH_VALUE_THRESHOLD_PAISE;
 
   await runInTransaction(db, async (client) => {
-    // Prevent a cart mutation between preview calculation and confirmation creation.
     const lockedCart = await client.query<{ version: number }>(
       'SELECT version FROM carts WHERE id = $1 AND user_id = $2 FOR UPDATE',
       [cart.id, auth.user.id]
@@ -262,9 +268,9 @@ export async function previewOrder(
 }
 
 /**
- * Atomic order placement.
- * Requires a valid, unexpired, unused confirmation owned by the user
- * and matching the current locked cart snapshot.
+ * Places an order atomically.
+ * The user, cart and confirmation rows are locked before the live cart
+ * is revalidated. Order creation and cart clearing commit together.
  */
 export async function placeOrder(
   db: Pool,
@@ -283,14 +289,14 @@ export async function placeOrder(
     );
   }
 
-  // Read the cart before the transaction. Its version is checked again
-  // after acquiring the cart row lock inside the transaction.
-  const confirmationLookup = await db.query<{ cart_id: string }>(
+  // Obtain the cart ID so the transaction can lock the cart before
+  // locking the confirmation, matching previewOrder's lock order.
+  const lookup = await db.query<{ cart_id: string }>(
     'SELECT cart_id FROM order_confirmations WHERE id = $1',
     [input.confirmation_id]
   );
 
-  if (!confirmationLookup.rows[0]) {
+  if (!lookup.rows[0]) {
     throw new DomainError(
       400,
       'CONFIRMATION_INVALID',
@@ -298,31 +304,21 @@ export async function placeOrder(
     );
   }
 
-  const confirmationOwner = await db.query<{ user_id: string }>(
-    'SELECT user_id FROM order_confirmations WHERE id = $1',
-    [input.confirmation_id]
-  );
+  const confirmationCartId = lookup.rows[0].cart_id;
 
-  if (confirmationOwner.rows[0]?.user_id !== auth.user.id) {
-    throw new DomainError(
-      403,
-      'FORBIDDEN',
-      'This confirmation ID does not belong to your account.'
+  const orderId = await runInTransaction(db, async (client: PoolClient) => {
+    // Serialize submissions for this user, including idempotent retries.
+    const userResult = await client.query(
+      'SELECT id FROM users WHERE id = $1 FOR UPDATE',
+      [auth.user.id]
     );
-  }
 
-  const confirmationCartId = confirmationLookup.rows[0].cart_id;
-  const liveCart = await viewCart(db, auth);
-
-  const orderId = await runInTransaction(db, async (client) => {
-    // Serialize order submissions for this user, including retries with
-    // the same idempotency key.
-    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [
-      auth.user.id,
-    ]);
+    if (!userResult.rows[0]) {
+      throw new DomainError(401, 'UNAUTHORIZED', 'User account not found.');
+    }
 
     if (input.idempotency_key) {
-      const existingByKey = await client.query<{ id: string }>(
+      const existing = await client.query<{ id: string }>(
         `
           SELECT id
           FROM orders
@@ -332,9 +328,24 @@ export async function placeOrder(
         [auth.user.id, input.idempotency_key]
       );
 
-      if (existingByKey.rows[0]) {
-        return existingByKey.rows[0].id;
+      if (existing.rows[0]) {
+        return existing.rows[0].id;
       }
+    }
+
+    // Lock the cart first to keep lock ordering consistent with previewOrder
+    // and the cart mutation service.
+    const cartLock = await client.query<{ id: string }>(
+      'SELECT id FROM carts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [confirmationCartId, auth.user.id]
+    );
+
+    if (!cartLock.rows[0]) {
+      throw new DomainError(
+        409,
+        'CART_CHANGED',
+        'Your cart no longer exists. Please preview the order again.'
+      );
     }
 
     const confirmationResult = await client.query<RawConfirmationRow>(
@@ -389,7 +400,7 @@ export async function placeOrder(
       );
     }
 
-    if (cfm.cart_id !== confirmationCartId || liveCart.id !== cfm.cart_id) {
+    if (cfm.cart_id !== confirmationCartId) {
       throw new DomainError(
         409,
         'CART_CHANGED',
@@ -397,17 +408,14 @@ export async function placeOrder(
       );
     }
 
-    // Lock the cart row. Cart mutation functions also lock this row,
-    // preventing changes until this transaction commits.
     const lockedCart = await client.query<{ version: number }>(
-      'SELECT version FROM carts WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      'SELECT version FROM carts WHERE id = $1 AND user_id = $2',
       [cfm.cart_id, auth.user.id]
     );
 
     if (
       !lockedCart.rows[0] ||
-      lockedCart.rows[0].version !== cfm.cart_version ||
-      liveCart.version !== cfm.cart_version
+      lockedCart.rows[0].version !== cfm.cart_version
     ) {
       throw new DomainError(
         409,
@@ -415,6 +423,10 @@ export async function placeOrder(
         'Your cart items changed after preview. Please generate a fresh order preview.'
       );
     }
+
+    // Re-read dishes, restaurant, pricing and policy checks using the same
+    // transaction client while the cart row remains locked.
+    const liveCart = await viewCart(client, auth, cfm.address_id);
 
     if (!liveCart.restaurant || liveCart.items.length === 0 || !liveCart.eta) {
       throw new DomainError(
@@ -429,6 +441,14 @@ export async function placeOrder(
       throw new DomainError(400, first.code, first.message, {
         violations: liveCart.violations,
       });
+    }
+
+    if (liveCart.version !== cfm.cart_version) {
+      throw new DomainError(
+        409,
+        'CART_CHANGED',
+        'Your cart changed after preview. Please generate a fresh order preview.'
+      );
     }
 
     const liveHash = createCartHash(auth, liveCart, cfm.address_id);
@@ -446,6 +466,18 @@ export async function placeOrder(
         409,
         code,
         'Cart items, prices, or profile rules changed after preview. Please generate a fresh preview_order.'
+      );
+    }
+
+    const address =
+      auth.addresses.find((a) => a.id === cfm.address_id) ??
+      auth.defaultAddress;
+
+    if (!address) {
+      throw new DomainError(
+        400,
+        'BAD_REQUEST',
+        'The delivery address is no longer available. Please select an address and preview again.'
       );
     }
 
@@ -467,10 +499,6 @@ export async function placeOrder(
         'Confirmation ID was already consumed.'
       );
     }
-
-    const address =
-      auth.addresses.find((a) => a.id === cfm.address_id) ??
-      auth.defaultAddress;
 
     const newOrderId = randomId('ord');
 
@@ -494,11 +522,11 @@ export async function placeOrder(
         auth.user.id,
         liveCart.restaurant.id,
         JSON.stringify({
-          label: address?.label ?? 'Home',
-          line1: address?.line1 ?? '',
-          area: address?.area ?? liveCart.restaurant.city,
-          city: address?.city ?? liveCart.restaurant.city,
-          pincode: address?.pincode ?? '',
+          label: address.label ?? 'Home',
+          line1: address.line1 ?? '',
+          area: address.area ?? liveCart.restaurant.city,
+          city: address.city ?? liveCart.restaurant.city,
+          pincode: address.pincode ?? '',
         }),
         liveCart.pricing.subtotal_paise,
         liveCart.pricing.delivery_fee_paise,
@@ -546,9 +574,10 @@ export async function placeOrder(
       [randomId('ose'), newOrderId, now]
     );
 
-    await client.query('DELETE FROM cart_items WHERE cart_id = $1', [
-      liveCart.id,
-    ]);
+    await client.query(
+      'DELETE FROM cart_items WHERE cart_id = $1',
+      [liveCart.id]
+    );
 
     await client.query(
       `
@@ -589,7 +618,11 @@ export async function getOrderById(
   const row = result.rows[0];
 
   if (!row) {
-    throw new DomainError(404, 'NOT_FOUND', `Order "${orderId}" was not found.`);
+    throw new DomainError(
+      404,
+      'NOT_FOUND',
+      `Order "${orderId}" was not found.`
+    );
   }
 
   if (row.user_id !== auth.user.id) {
@@ -690,15 +723,8 @@ export async function cancelOrder(
   orderId: string,
   reason?: string
 ): Promise<OrderView> {
-  const current = await getOrderById(db, auth, orderId);
-
-  if (!canCancelOrder(current.status)) {
-    throw new DomainError(
-      400,
-      'CANCELLATION_NOT_ALLOWED',
-      `Order "${orderId}" cannot be cancelled because it is already in "${current.status}" status. Cancellation is allowed only during PLACED or ACCEPTED states.`
-    );
-  }
+  // Verify ownership before attempting the status transition.
+  await getOrderById(db, auth, orderId);
 
   const changed = await transitionOrderStatus(
     db,
@@ -712,7 +738,7 @@ export async function cancelOrder(
     throw new DomainError(
       400,
       'CANCELLATION_NOT_ALLOWED',
-      'The order status changed before cancellation could be completed.'
+      `Order "${orderId}" cannot be cancelled because its status no longer permits cancellation.`
     );
   }
 
@@ -743,6 +769,10 @@ export async function transitionOrderStatus(
       return false;
     }
 
+    if (nextStatus === 'CANCELLED' && !canCancelOrder(row.status)) {
+      return false;
+    }
+
     await client.query(
       `
         UPDATE orders
@@ -767,7 +797,15 @@ export async function transitionOrderStatus(
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7)
       `,
-      [randomId('ose'), orderId, row.status, nextStatus, source, note ?? null, now]
+      [
+        randomId('ose'),
+        orderId,
+        row.status,
+        nextStatus,
+        source,
+        note ?? null,
+        now,
+      ]
     );
 
     return true;
