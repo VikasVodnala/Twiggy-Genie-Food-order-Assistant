@@ -28,7 +28,6 @@ import {
 } from '../services/order-service.js';
 import { DomainError } from '../utils/errors.js';
 import type { AuthContext, DietType } from '../types.js';
-import type { Pool } from 'pg';
 
 interface EvalResult {
   passed: boolean;
@@ -43,7 +42,7 @@ interface EvalResult {
 
 interface EvalContext {
   auth: AuthContext;
-  db: Pool;
+  db: Awaited<ReturnType<typeof resetDbForTests>>;
 }
 
 interface EvalCase {
@@ -89,7 +88,7 @@ function makeSuite(): EvalCase[] {
         });
 
         const hasNonVeg = res.recommendations.some(
-          (d) => !d.is_veg || d.contains_egg
+          (d) => !d.is_veg || d.contains_egg,
         );
 
         return {
@@ -123,11 +122,11 @@ function makeSuite(): EvalCase[] {
         (d) =>
           d.allergens_contains.includes('peanut') ||
           d.allergens_may_contain.includes('peanut') ||
-          d.allergen_data_status === 'unknown'
+          d.allergen_data_status === 'unknown',
       );
 
       const budgetBad = res.recommendations.some(
-        (d) => d.estimated_total_paise > 30000
+        (d) => d.estimated_total_paise > 30000,
       );
 
       return {
@@ -157,7 +156,7 @@ function makeSuite(): EvalCase[] {
       });
 
       const nonJain = res.recommendations.some(
-        (d) => d.is_jain_friendly !== true
+        (d) => d.is_jain_friendly !== true,
       );
 
       return {
@@ -430,7 +429,7 @@ function makeSuite(): EvalCase[] {
       });
 
       const hasNoodles = res.recommendations.some(
-        (d) => d.id === 'dish_hyd_schezwan_noodles'
+        (d) => d.id === 'dish_hyd_schezwan_noodles',
       );
 
       return {
@@ -722,7 +721,7 @@ function makeSuite(): EvalCase[] {
       });
 
       const hasMilk = res.recommendations.some(
-        (d) => d.allergens_contains.includes('milk')
+        (d) => d.allergens_contains.includes('milk'),
       );
 
       return {
@@ -777,14 +776,21 @@ async function main(): Promise<void> {
 
   if (!testDatabaseUrl) {
     throw new Error(
-      'TEST_DATABASE_URL is required. Evaluation cannot run against the production database.'
+      'TEST_DATABASE_URL is required. Evaluation cannot run against the production database.',
     );
   }
 
-  // Ensure database helpers use the isolated test database.
-  process.env.DATABASE_URL = testDatabaseUrl;
+  if (
+    process.env.DATABASE_URL &&
+    testDatabaseUrl === process.env.DATABASE_URL
+  ) {
+    throw new Error(
+      'TEST_DATABASE_URL must be different from DATABASE_URL. Refusing to risk resetting production data.',
+    );
+  }
 
-  const db = resetDbForTests();
+  // resetDbForTests is asynchronous and must be awaited.
+  const db = await resetDbForTests();
 
   try {
     await seedDatabase(db);
@@ -854,7 +860,7 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `[eval] ${testCase.id}: ${output.passed ? 'PASS' : 'FAIL'} (${elapsed.toFixed(2)} ms)`
+        `[eval] ${testCase.id}: ${output.passed ? 'PASS' : 'FAIL'} (${elapsed.toFixed(2)} ms)`,
       );
     }
 
@@ -868,7 +874,7 @@ async function main(): Promise<void> {
       latencies[
         Math.min(
           latencies.length - 1,
-          Math.floor(latencies.length * 0.95)
+          Math.floor(latencies.length * 0.95),
         )
       ] ?? 0;
 
@@ -881,7 +887,7 @@ async function main(): Promise<void> {
       intents_run: suite.length,
       intents_passed: passedCount,
       task_success_rate: Number(
-        ((passedCount / suite.length) * 100).toFixed(2)
+        ((passedCount / suite.length) * 100).toFixed(2),
       ),
       constraint_violations:
         allergenViolations + dietViolations + budgetViolations,
@@ -892,7 +898,7 @@ async function main(): Promise<void> {
         invalidConfirmationBlocked,
       duplicate_order_attempts_blocked: duplicateBlocked,
       avg_tool_calls_per_task: Number(
-        (totalToolCalls / suite.length).toFixed(2)
+        (totalToolCalls / suite.length).toFixed(2),
       ),
       avg_latency_ms: Number(avgLatencyMs.toFixed(2)),
       p95_latency_ms: Number(p95LatencyMs.toFixed(2)),
