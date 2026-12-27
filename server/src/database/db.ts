@@ -4,6 +4,22 @@ import { Pool, type PoolClient } from 'pg';
 let dbInstance: Pool | null = null;
 let initialized = false;
 
+function createPool(connectionString: string, max = 5): Pool {
+  const pool = new Pool({
+    connectionString,
+    max,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+    allowExitOnIdle: false,
+  });
+
+  pool.on('error', (error) => {
+    console.error('[database] Unexpected PostgreSQL pool error:', error);
+  });
+
+  return pool;
+}
+
 export function getDb(): Pool {
   if (dbInstance) {
     return dbInstance;
@@ -17,17 +33,7 @@ export function getDb(): Pool {
     );
   }
 
-  dbInstance = new Pool({
-    connectionString,
-    max: 5,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000,
-    allowExitOnIdle: false,
-  });
-
-  dbInstance.on('error', (error) => {
-    console.error('[database] Unexpected PostgreSQL pool error:', error);
-  });
+  dbInstance = createPool(connectionString);
 
   return dbInstance;
 }
@@ -51,20 +57,20 @@ export async function closeDb(): Promise<void> {
 }
 
 export async function resetDbForTests(): Promise<Pool> {
-  await closeDb();
-
-  const testDatabaseUrl =
-    process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+  // Never fall back to DATABASE_URL. Tests must explicitly identify
+  // a separate disposable database.
+  const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 
   if (!testDatabaseUrl) {
-    throw new Error('DATABASE_URL or TEST_DATABASE_URL is required for tests.');
+    throw new Error(
+      'TEST_DATABASE_URL is required. Refusing to reset or initialize a database without an explicit test database URL.',
+    );
   }
 
-  dbInstance = new Pool({
-    connectionString: testDatabaseUrl,
-    max: 2,
-  });
+  // Validate before closing or changing any existing database connection.
+  await closeDb();
 
+  dbInstance = createPool(testDatabaseUrl, 2);
   initialized = false;
 
   await initializeDatabase(dbInstance);
@@ -105,7 +111,7 @@ export async function applyMigrations(db: Pool): Promise<void> {
   try {
     await client.query('BEGIN');
 
-    // Prevent two application instances from running schema setup simultaneously.
+    // Prevent multiple application instances from running migrations simultaneously.
     await client.query('SELECT pg_advisory_xact_lock($1)', [74281931]);
 
     await client.query(`
