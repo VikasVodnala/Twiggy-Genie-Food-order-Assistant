@@ -1,3 +1,4 @@
+
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { ApiError, api, getStoredToken, setStoredToken } from '../lib/api';
 import type { AuthContextData, CartView, OrderPreview, OrderView } from '../lib/types';
@@ -70,11 +71,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setCart(null);
       return;
     }
+
     try {
       const c = await api.getCart();
       setCart(c);
     } catch {
-      // ignore if unauth
+      // Ignore unauthenticated or temporary errors.
     }
   }, []);
 
@@ -83,14 +85,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setActiveOrder(null);
       return;
     }
+
     try {
-      const { orders } = await api.listOrders();
-      const active = orders.find((o) =>
+      const response = await api.listOrders() as { orders: OrderView[] };
+      const orders = response.orders ?? [];
+
+      const active = orders.find((o: OrderView) =>
         ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY'].includes(o.status)
       );
+
       setActiveOrder(active ?? null);
     } catch {
-      // ignore
+      // Ignore temporary errors.
     }
   }, []);
 
@@ -102,6 +108,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLoadingAuth(false);
       return;
     }
+
     try {
       const data = await api.me();
       setAuth(data);
@@ -111,6 +118,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setStoredToken(null);
       setAuth(null);
       setCart(null);
+      setActiveOrder(null);
     } finally {
       setLoadingAuth(false);
     }
@@ -120,12 +128,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshAuth();
   }, [refreshAuth]);
 
-  // Periodically keep active order pill fresh
   useEffect(() => {
     if (!activeOrder) return;
+
     const timer = setInterval(() => {
       void refreshActiveOrder();
     }, 8000);
+
     return () => clearInterval(timer);
   }, [activeOrder, refreshActiveOrder]);
 
@@ -143,8 +152,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       await api.logout();
     } catch {
-      // ignore
+      // Ignore logout request errors.
     }
+
     setStoredToken(null);
     setAuth(null);
     setCart(null);
@@ -159,6 +169,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast('Please sign in first to add items to your cart.', 'error');
         return false;
       }
+
       try {
         const nextCart = await api.addToCart(dishId, quantity, false);
         setCart(nextCart);
@@ -167,14 +178,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.code === 'DIFFERENT_RESTAURANT') {
-          const details = (err.details as { current_restaurant_name?: string } | undefined) ?? {};
+          const details =
+            (err.details as { current_restaurant_name?: string } | undefined) ?? {};
+
           setReplacePrompt({
             dishId,
             quantity,
             currentRestaurant: details.current_restaurant_name ?? 'another restaurant',
           });
+
           return false;
         }
+
         toast(err instanceof Error ? err.message : 'Unable to add item.', 'error');
         return false;
       }
@@ -184,8 +199,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const confirmReplaceRestaurant = useCallback(async () => {
     if (!replacePrompt) return;
+
     try {
-      const nextCart = await api.addToCart(replacePrompt.dishId, replacePrompt.quantity, true);
+      const nextCart = await api.addToCart(
+        replacePrompt.dishId,
+        replacePrompt.quantity,
+        true
+      );
+
       setCart(nextCart);
       setPreview(null);
       setReplacePrompt(null);
@@ -195,7 +216,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [replacePrompt, toast]);
 
-  const cancelReplaceRestaurant = useCallback(() => setReplacePrompt(null), []);
+  const cancelReplaceRestaurant = useCallback(() => {
+    setReplacePrompt(null);
+  }, []);
 
   const updateCartQty = useCallback(
     async (itemId: string, quantity: number) => {
@@ -271,6 +294,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
 export function useApp() {
   const ctx = useContext(AppContext);
-  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+
+  if (!ctx) {
+    throw new Error('useApp must be used inside AppProvider');
+  }
+
   return ctx;
 }
