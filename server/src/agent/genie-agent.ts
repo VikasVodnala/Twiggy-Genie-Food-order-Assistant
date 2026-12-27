@@ -203,27 +203,33 @@ export function extractIntent(
   };
 }
 
-async function recordTool(
+type ToolResult<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: unknown };
+
+async function recordTool<T = void>(
   trace: ToolTraceEntry[],
   toolName: string,
   label: string,
   inputSummary: Record<string, unknown>,
-  fn: () => Promise<string> | string
-): Promise<{ ok: true } | { ok: false; error: unknown }> {
+  fn: () => Promise<T> | T
+): Promise<ToolResult<T>> {
   const start = Date.now();
 
   try {
-    const resultSummary = await fn();
+    const value = await fn();
+
     trace.push({
       id: randomId('tr'),
       tool_name: toolName,
       label,
       status: 'completed',
       input_summary: inputSummary,
-      result_summary: resultSummary,
+      result_summary: typeof value === 'string' ? value : 'Completed successfully',
       duration_ms: Date.now() - start,
     });
-    return { ok: true };
+
+    return { ok: true, value };
   } catch (error) {
     const blocked =
       error instanceof DomainError &&
@@ -240,6 +246,7 @@ async function recordTool(
       duration_ms: Date.now() - start,
       error: error instanceof DomainError ? error.code : 'ERROR',
     });
+
     return { ok: false, error };
   }
 }
@@ -475,7 +482,7 @@ export async function runGenieTurn(
       return result;
     }
 
-    const placement = await recordTool(
+    const placement = await recordTool<OrderView>(
       trace,
       'place_order',
       'Placing verified order atomically',
@@ -486,18 +493,20 @@ export async function runGenieTurn(
         ),
       },
       async () => {
-        order = await placeOrder(db, auth, {
+        const placedOrder = await placeOrder(db, auth, {
           confirmation_id: context.pending_confirmation_id!,
           idempotency_key: `genie_${conversation.id}_${context.pending_confirmation_id}`,
           high_value_confirmed: Boolean(
             context.high_value_step_acked || input.action === 'confirm_high_value'
           ),
         });
-        return `Order ${order.id} placed (${formatRupees(order.total_paise)})`;
+
+        return placedOrder;
       }
     );
 
-    if (placement.ok && order) {
+    if (placement.ok) {
+      order = placement.value;
       context.pending_confirmation_id = null;
       context.pending_high_value = false;
       context.high_value_step_acked = false;
@@ -510,7 +519,7 @@ export async function runGenieTurn(
       context.pending_high_value = false;
       context.high_value_step_acked = false;
       state = 'ERROR_RECOVERY';
-      const error = placement.ok ? null : placement.error;
+      const error = placement.error;
       reply = `I couldn't place the order safely: **${error instanceof Error ? error.message : 'Unable to place order.'}**\n\nPlease review your cart and generate a fresh preview before confirming.`;
     }
 
@@ -536,18 +545,18 @@ export async function runGenieTurn(
     input.action === 'preview' ||
     /\b(preview|checkout|check\s+out|review\s+(my\s+)?(cart|order)|ready\s+to\s+order|place\s+(my\s+)?order)\b/i.test(lower)
   ) {
-    const result = await recordTool(
+    const result = await recordTool<OrderPreview>(
       trace,
       'preview_order',
       'Creating verified order preview',
       { address_id: auth.defaultAddress?.id ?? 'default' },
       async () => {
-        preview = await previewOrder(db, auth);
-        return `Total ${formatRupees(preview.pricing.total_paise)} · Confirmation expires in 10m`;
+        return await previewOrder(db, auth);
       }
     );
 
-    if (result.ok && preview) {
+    if (result.ok) {
+      preview = result.value;
       context.pending_confirmation_id = preview.confirmation_id;
       context.pending_high_value = preview.high_value_confirmation_required;
       context.high_value_step_acked = false;
@@ -556,7 +565,7 @@ export async function runGenieTurn(
       reply = `Here's your verified order preview from **${preview.restaurant.name}**:\n\n${preview.confirmation_prompt}\n\n_(Reply **"Yes, confirm"** or click the button below. Nothing is placed until you approve.)_`;
     } else {
       state = 'CART_REVIEW';
-      reply = `I can't create an order preview yet: ${result.ok ? 'Cart cannot be previewed yet.' : result.error instanceof Error ? result.error.message : 'Unknown error'}`;
+      reply = `I can't create an order preview yet: ${result.error instanceof Error ? result.error.message : 'Unknown error'}`;
     }
 
     const turn: GenieTurnResult = {
@@ -578,20 +587,18 @@ export async function runGenieTurn(
 
   // Track orders.
   if (/\b(track|status|where\s+is\s+my\s+order)\b/i.test(lower)) {
-    const result = await recordTool(
+    const result = await recordTool<OrderView | null>(
       trace,
       'track_order',
       'Checking your order status',
       {},
       async () => {
         const orders = await listUserOrders(db, auth);
-        order = orders[0] ?? null;
-        return `Found ${orders.length} order(s)`;
+        return orders[0] ?? null;
       }
     );
 
-    const orders = result.ok ? await listUserOrders(db, auth) : [];
-    order = orders[0] ?? null;
+    order = result.ok ? result.value : null;
 
     if (!order) {
       state = 'COLLECTING_INTENT';
@@ -619,23 +626,23 @@ export async function runGenieTurn(
       state = 'ERROR_RECOVERY';
       reply = `I couldn't find an active order to cancel.`;
     } else {
-      const result = await recordTool(
+      const result = await recordTool<OrderView>(
         trace,
         'cancel_order',
         'Requesting backend cancellation check',
         { order_id: latest.id },
         async () => {
-          order = await cancelOrder(db, auth, latest.id, 'Requested via Genie chat');
-          return `Order ${latest.id} cancelled`;
+          return await cancelOrder(db, auth, latest.id, 'Requested via Genie chat');
         }
       );
 
-      if (result.ok && order) {
+      if (result.ok) {
+        order = result.value;
         state = 'ORDER_TRACKING';
         reply = `Order **${latest.id}** has been cancelled successfully.`;
       } else {
         state = 'ERROR_RECOVERY';
-        reply = result.ok ? 'Cancellation is not allowed for this order.' : result.error instanceof Error ? result.error.message : 'Cancellation failed.';
+        reply = result.error instanceof Error ? result.error.message : 'Cancellation failed.';
       }
     }
 
@@ -650,10 +657,13 @@ export async function runGenieTurn(
 
   // Clear cart.
   if (/\b(clear|empty)\s+(my\s+)?cart\b/i.test(lower)) {
-    await recordTool(trace, 'view_cart', 'Clearing your shared cart', {}, async () => {
-      await clearCart(db, auth);
-      return 'Cart cleared';
-    });
+    await recordTool(
+      trace, 'view_cart', 'Clearing your shared cart', {},
+      async () => {
+        await clearCart(db, auth);
+        return 'Cart cleared';
+      }
+    );
 
     context.pending_confirmation_id = null;
     context.pending_high_value = false;
