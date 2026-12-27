@@ -1,5 +1,5 @@
 
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { CITY_DEFAULT_COORDS, type SupportedCity } from '../config.js';
 import { calculateEta, estimateDishTotalPaise } from '../policies/budget-eta-policy.js';
 import {
@@ -20,6 +20,8 @@ import type {
   SpiceLevel,
 } from '../types.js';
 import { DomainError } from '../utils/errors.js';
+
+type DbConnection = Pool | PoolClient;
 
 interface RawRestaurantRow {
   id: string;
@@ -195,7 +197,7 @@ export interface RestaurantSearchResult extends Restaurant {
 }
 
 export async function getRestaurantById(
-  db: Pool,
+  db: DbConnection,
   id: string,
 ): Promise<Restaurant> {
   const result = await db.query<RawRestaurantRow>(
@@ -217,7 +219,7 @@ export async function getRestaurantById(
 }
 
 export async function getDishById(
-  db: Pool,
+  db: DbConnection,
   id: string,
 ): Promise<Dish> {
   const result = await db.query<RawDishRow>(
