@@ -197,7 +197,7 @@ export function GeniePage() {
       created_at: new Date().toISOString(),
     };
 
-    setMessages((prev) => [...prev, optimisticUser]);
+    setMessages((prev: GenieChatMessage[]) => [...prev, optimisticUser]);
 
     try {
       const res = await api.genieChat({
@@ -221,7 +221,7 @@ export function GeniePage() {
         created_at: new Date().toISOString(),
       };
 
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev: GenieChatMessage[]) => [...prev, assistantMsg]);
 
       if (res.cart_updated || res.order) {
         await Promise.all([refreshCart(), refreshActiveOrder()]);
@@ -236,7 +236,7 @@ export function GeniePage() {
         'error'
       );
 
-      setMessages((prev) => [
+      setMessages((prev: GenieChatMessage[]) => [
         ...prev,
         {
           id: `tmp_err_${Date.now()}`,
@@ -269,33 +269,39 @@ export function GeniePage() {
 
       setActiveConvId(data.id);
 
-      setMessages(
-        data.messages.map(
-          (m: {
-            id: string;
-            role: GenieChatMessage['role'];
-            content: string;
-            tool_trace: ToolTraceEntry[];
-            metadata: Record<string, unknown>;
-            created_at: string;
-          }) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            tool_trace: m.tool_trace,
-            recommendations:
-              (m.metadata.recommendations as GenieChatMessage['recommendations']) ?? [],
-            preview:
-              (m.metadata.preview as GenieChatMessage['preview']) ?? null,
-            order:
-              (m.metadata.order as GenieChatMessage['order']) ?? null,
-            clarification:
-              (m.metadata.clarification as GenieChatMessage['clarification']) ?? null,
-            high_value_prompt: Boolean(m.metadata.high_value_prompt),
-            created_at: m.created_at,
-          })
-        )
+      type ConversationMessage = {
+        id: string;
+        role: GenieChatMessage['role'];
+        content: string;
+        tool_trace: ToolTraceEntry[];
+        metadata: Record<string, unknown>;
+        created_at: string;
+      };
+
+      // Explicitly type the API response before mapping it. This avoids
+      // implicit-any inference for the map callback in strict TypeScript builds.
+      const conversationMessages = data.messages as ConversationMessage[];
+
+      const mappedMessages: GenieChatMessage[] = conversationMessages.map(
+        (m: ConversationMessage): GenieChatMessage => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          tool_trace: m.tool_trace,
+          recommendations:
+            (m.metadata.recommendations as GenieChatMessage['recommendations']) ?? [],
+          preview:
+            (m.metadata.preview as GenieChatMessage['preview']) ?? null,
+          order:
+            (m.metadata.order as GenieChatMessage['order']) ?? null,
+          clarification:
+            (m.metadata.clarification as GenieChatMessage['clarification']) ?? null,
+          high_value_prompt: Boolean(m.metadata.high_value_prompt),
+          created_at: m.created_at,
+        })
       );
+
+      setMessages(mappedMessages);
     } catch {
       toast('Could not load conversation.', 'error');
     }
