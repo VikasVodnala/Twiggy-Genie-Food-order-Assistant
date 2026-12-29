@@ -16,12 +16,10 @@
     "import:dataset": "npm run import:dataset --workspace=server",
     "test": "npm run test --workspace=server",
     "eval": "npm run eval --workspace=server",
-    "start": "npm run start --workspace=server"
+    "start": "npm run start --workspace=server",
+    "test:serverless": "node scripts/verify-serverless.mjs"
   },
   "engines": {
-    "node": ">=22.0.0"
-  },
-  "dependencies": {
-    "twiggy-genie": "file:"
+    "node": "22.x"
   }
 }

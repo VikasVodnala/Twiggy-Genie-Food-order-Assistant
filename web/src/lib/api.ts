@@ -48,6 +48,7 @@ async function request<T>(
   const token = getStoredToken();
   const headers = new Headers(init.headers);
 
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
   if (init.body && !headers.has('Content-Type')) {
@@ -65,7 +66,7 @@ async function request<T>(
     } catch {
       throw new ApiError(
         response.status,
-        `Server returned a non-JSON response: ${responseText.slice(0, 150)}`,
+        `API returned a non-JSON response (HTTP ${response.status}). Please check the deployment's API routing and runtime logs.`,
       );
     }
   }

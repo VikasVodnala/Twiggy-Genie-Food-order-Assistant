@@ -1,16 +1,38 @@
 
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
+import { runInTransaction } from './db.js';
 import { CITY_DEFAULT_COORDS } from '../config.js';
 import { hashPassword, randomId } from '../utils/crypto.js';
 import { SEED_DISHES, SEED_RESTAURANTS } from './seed-data.js';
 
-export async function seedDatabase(
-  db: Pool
-): Promise<{
+interface SeedResult {
   restaurants: number;
   dishes: number;
   demoUserCreated: boolean;
-}> {
+}
+
+const SEED_LOCK = 74281932;
+
+/** Explicit seed command; updates the curated fixture IDs atomically. */
+export function seedDatabase(db: Pool): Promise<SeedResult> {
+  return runInTransaction(db, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [SEED_LOCK]);
+    return seedWithClient(client);
+  });
+}
+
+/** Cold starts in different runtimes must not both seed, or see half a seed. */
+export function seedDatabaseIfEmpty(db: Pool): Promise<SeedResult | null> {
+  return runInTransaction(db, async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock($1)', [SEED_LOCK]);
+    const result = await client.query<{ is_empty: boolean }>(
+      'SELECT NOT EXISTS (SELECT 1 FROM restaurants) AS is_empty'
+    );
+    return result.rows[0]?.is_empty ? seedWithClient(client) : null;
+  });
+}
+
+async function seedWithClient(client: PoolClient): Promise<SeedResult> {
   const now = new Date().toISOString();
 
   const insertRestaurant = `
@@ -46,7 +68,7 @@ export async function seedDatabase(
   `;
 
   for (const r of SEED_RESTAURANTS) {
-    await db.query(insertRestaurant, [
+    await client.query(insertRestaurant, [
       r.id,
       r.name,
       r.description,
@@ -106,7 +128,7 @@ export async function seedDatabase(
   `;
 
   for (const d of SEED_DISHES) {
-    await db.query(insertDish, [
+    await client.query(insertDish, [
       d.id,
       d.restaurant_id,
       d.name,
@@ -135,7 +157,7 @@ export async function seedDatabase(
   // Create the demo account only if it does not already exist.
   let demoUserCreated = false;
 
-  const existing = await db.query<{ id: string }>(
+  const existing = await client.query<{ id: string }>(
     'SELECT id FROM users WHERE email = $1 LIMIT 1',
     ['demo@twiggygenie.app']
   );
@@ -144,110 +166,92 @@ export async function seedDatabase(
     const userId = 'usr_demo_aarav';
     const hyd = CITY_DEFAULT_COORDS.Hyderabad;
 
-    const client = await db.connect();
+    const inserted = await client.query(
+      `
+        INSERT INTO users (
+          id, name, email, phone, password_hash,
+          is_eval, created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, FALSE, $6, $7)
+        ON CONFLICT(email) DO NOTHING
+      `,
+      [
+        userId,
+        'Aarav Sharma',
+        'demo@twiggygenie.app',
+        '+91 98765 43210',
+        hashPassword('twiggy1234'),
+        now,
+        now,
+      ]
+    );
 
-    try {
-      await client.query('BEGIN');
-
+    if (inserted.rowCount === 1) {
       await client.query(
         `
-          INSERT INTO users (
-            id, name, email, phone, password_hash,
-            is_eval, created_at, updated_at
+          INSERT INTO user_profiles (
+            user_id, city, diet, allergens_json,
+            default_budget_paise, created_at, updated_at
           )
-          VALUES ($1, $2, $3, $4, $5, FALSE, $6, $7)
-          ON CONFLICT(email) DO NOTHING
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
+          ON CONFLICT(user_id) DO NOTHING
         `,
         [
           userId,
-          'Aarav Sharma',
-          'demo@twiggygenie.app',
-          '+91 98765 43210',
-          hashPassword('twiggy1234'),
+          'Hyderabad',
+          'veg',
+          JSON.stringify(['peanut']),
+          35000,
           now,
           now,
         ]
       );
 
-      const createdUser = await client.query<{ id: string }>(
-        'SELECT id FROM users WHERE email = $1 LIMIT 1',
-        ['demo@twiggygenie.app']
+      await client.query(
+        `
+          INSERT INTO addresses (
+            id, user_id, label, line1, area, city, pincode,
+            latitude, longitude, is_default, created_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, $10)
+        `,
+        [
+          randomId('addr'),
+          userId,
+          'Home',
+          'Flat 402, Lotus Residency, Road No. 10',
+          'Banjara Hills',
+          'Hyderabad',
+          '500034',
+          hyd.lat - 0.015,
+          hyd.lng - 0.04,
+          now,
+        ]
       );
 
-      if (createdUser.rowCount && createdUser.rows[0].id === userId) {
-        await client.query(
-          `
-            INSERT INTO user_profiles (
-              user_id, city, diet, allergens_json,
-              default_budget_paise, created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT(user_id) DO NOTHING
-          `,
-          [
-            userId,
-            'Hyderabad',
-            'veg',
-            JSON.stringify(['peanut']),
-            35000,
-            now,
-            now,
-          ]
-        );
+      await client.query(
+        `
+          INSERT INTO addresses (
+            id, user_id, label, line1, area, city, pincode,
+            latitude, longitude, is_default, created_at
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, $10)
+        `,
+        [
+          randomId('addr'),
+          userId,
+          'Work',
+          'Tower B, Cyber Gateway, Hitech City',
+          'Madhapur',
+          'Hyderabad',
+          '500081',
+          17.4485,
+          78.382,
+          now,
+        ]
+      );
 
-        await client.query(
-          `
-            INSERT INTO addresses (
-              id, user_id, label, line1, area, city, pincode,
-              latitude, longitude, is_default, created_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, $10)
-          `,
-          [
-            randomId('addr'),
-            userId,
-            'Home',
-            'Flat 402, Lotus Residency, Road No. 10',
-            'Banjara Hills',
-            'Hyderabad',
-            '500034',
-            hyd.lat - 0.015,
-            hyd.lng - 0.04,
-            now,
-          ]
-        );
-
-        await client.query(
-          `
-            INSERT INTO addresses (
-              id, user_id, label, line1, area, city, pincode,
-              latitude, longitude, is_default, created_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, $10)
-          `,
-          [
-            randomId('addr'),
-            userId,
-            'Work',
-            'Tower B, Cyber Gateway, Hitech City',
-            'Madhapur',
-            'Hyderabad',
-            '500081',
-            17.4485,
-            78.382,
-            now,
-          ]
-        );
-
-        demoUserCreated = true;
-      }
-
-      await client.query('COMMIT');
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+      demoUserCreated = true;
     }
   }
 

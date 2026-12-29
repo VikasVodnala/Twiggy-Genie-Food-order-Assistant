@@ -43,7 +43,7 @@ import {
   previewOrder,
 } from './services/order-service.js';
 import type { AuthContext, DietType, SpiceLevel } from './types.js';
-import { DomainError } from './utils/errors.js';
+import { DomainError, safeErrorCode } from './utils/errors.js';
 
 interface AuthedRequest extends Request {
   auth?: AuthContext;
@@ -81,7 +81,7 @@ function authOf(req: Request): AuthContext {
   return auth;
 }
 
-export function createApp(db: Pool) {
+export function createApp(db: Pool, options: { serveFrontend?: boolean } = {}) {
   const app = express();
 
   app.use(
@@ -151,11 +151,11 @@ export function createApp(db: Pool) {
 
   // ── Streamable HTTP MCP Endpoint ───────────────────────────
 
-  app.post('/mcp', (req, res, next) => {
+  app.post(['/mcp', '/api/mcp'], (req, res, next) => {
     void handleMcpHttpRequest(db, req, res).catch(next);
   });
 
-  app.get('/mcp', (_req, res) => {
+  app.get(['/mcp', '/api/mcp'], (_req, res) => {
     res.status(405).json({
       jsonrpc: '2.0',
       error: {
@@ -687,14 +687,19 @@ export function createApp(db: Pool) {
     })
   );
 
-  // ── Serve built frontend in production ──────────────────────
+  // API/MCP routes must never return the frontend or Express HTML 404.
+  app.use(['/api', '/mcp'], (_req, res) => {
+    res.status(404).json({ error: 'API route not found', code: 'NOT_FOUND' });
+  });
+
+  // ── Serve built frontend in standalone production ───────────
 
   const webDistDir = path.join(config.repoRoot, 'web/dist');
 
-  if (fs.existsSync(webDistDir)) {
+  if (options.serveFrontend !== false && fs.existsSync(webDistDir)) {
     app.use(express.static(webDistDir));
 
-    app.get(/^(?!\/api\/|\/mcp).*/, (_req, res) => {
+    app.get(/^(?!\/(?:api|mcp)(?:\/|$)).*/, (_req, res) => {
       res.sendFile(path.join(webDistDir, 'index.html'));
     });
   }
@@ -708,6 +713,11 @@ export function createApp(db: Pool) {
       res: Response,
       _next: NextFunction
     ) => {
+      if (res.headersSent) {
+        _next(err);
+        return;
+      }
+
       if (err instanceof DomainError) {
         res.status(err.statusCode).json({
           error: err.message,
@@ -728,7 +738,17 @@ export function createApp(db: Pool) {
         return;
       }
 
-      console.error('[api] unhandled error:', err);
+      // express.json() reports malformed JSON as a 400, not a server error.
+      if (typeof err === 'object' && err !== null && 'status' in err &&
+          (err.status === 400 || err.status === 413)) {
+        res.status(err.status).json({
+          error: err.status === 400 ? 'Invalid request body' : 'Request body too large',
+          code: 'BAD_REQUEST',
+        });
+        return;
+      }
+
+      console.error('[api] unhandled error:', safeErrorCode(err));
 
       res.status(500).json({
         error: 'Internal server error',

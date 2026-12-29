@@ -1,5 +1,7 @@
 
+import '../config.js';
 import { Pool, type PoolClient } from 'pg';
+import { safeErrorCode } from '../utils/errors.js';
 
 let dbInstance: Pool | null = null;
 let initialized = false;
@@ -10,11 +12,11 @@ function createPool(connectionString: string, max = 5): Pool {
     max,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
-    allowExitOnIdle: false,
+    allowExitOnIdle: true,
   });
 
   pool.on('error', (error) => {
-    console.error('[database] Unexpected PostgreSQL pool error:', error);
+    console.error('[database] Unexpected PostgreSQL pool error:', safeErrorCode(error));
   });
 
   return pool;
@@ -28,9 +30,9 @@ export function getDb(): Pool {
   const connectionString = process.env.DATABASE_URL;
 
   if (!connectionString) {
-    throw new Error(
-      'DATABASE_URL is missing. Add your Supabase PostgreSQL connection string to the environment variables.',
-    );
+    throw Object.assign(new Error('DATABASE_URL is missing.'), {
+      code: 'DATABASE_URL_MISSING',
+    });
   }
 
   dbInstance = createPool(connectionString);
@@ -65,6 +67,10 @@ export async function resetDbForTests(): Promise<Pool> {
     throw new Error(
       'TEST_DATABASE_URL is required. Refusing to reset or initialize a database without an explicit test database URL.',
     );
+  }
+
+  if (testDatabaseUrl === process.env.DATABASE_URL) {
+    throw new Error('TEST_DATABASE_URL must identify a separate disposable database.');
   }
 
   // Validate before closing or changing any existing database connection.

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
-import { resetDbForTests } from '../database/db.js';
+import { closeDb, resetDbForTests } from '../database/db.js';
 import { seedDatabase } from '../database/seed.js';
 import { runGenieTurn } from '../agent/genie-agent.js';
 import { authenticateBearerToken } from '../services/auth-service.js';
@@ -9,10 +9,11 @@ import { transitionOrderStatus } from '../services/order-service.js';
 
 let server: http.Server;
 let baseUrl = '';
-const db = resetDbForTests();
+let db: Awaited<ReturnType<typeof resetDbForTests>>;
 
 beforeAll(async () => {
-  seedDatabase(db);
+  db = await resetDbForTests();
+  await seedDatabase(db);
   const app = createApp(db);
   await new Promise<void>((resolve) => {
     server = app.listen(0, '127.0.0.1', () => {
@@ -26,7 +27,11 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  try {
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+  } finally {
+    await closeDb();
+  }
 });
 
 async function getEvalToken(body: { diet: string; allergens: string[]; city: string; budget: number }) {
@@ -228,8 +233,8 @@ describe('eval token & MCP server contract', () => {
     expect(trackB.data.code).toBe('FORBIDDEN');
 
     // Move order to PREPARING -> cancel_order must be rejected
-    transitionOrderStatus(db, orderId, 'ACCEPTED', 'test');
-    transitionOrderStatus(db, orderId, 'PREPARING', 'test');
+    await transitionOrderStatus(db, orderId, 'ACCEPTED', 'test');
+    await transitionOrderStatus(db, orderId, 'PREPARING', 'test');
     const cancelDenied = parseToolPayload(
       await callMcp(tokenA, 'tools/call', { name: 'cancel_order', arguments: { order_id: orderId } })
     );
@@ -267,23 +272,23 @@ describe('eval token & MCP server contract', () => {
 
   it('runs multi-turn Genie agent flow without premature ordering', async () => {
     const token = await getEvalToken({ diet: 'veg', allergens: ['peanut'], city: 'Hyderabad', budget: 350 });
-    const auth = authenticateBearerToken(db, token);
+    const auth = await authenticateBearerToken(db, token);
 
-    const t1 = runGenieTurn(db, auth, { message: 'Order spicy vegetarian dinner under ₹300, no peanuts, in 35 minutes' });
+    const t1 = await runGenieTurn(db, auth, { message: 'Order spicy vegetarian dinner under ₹300, no peanuts, in 35 minutes' });
     expect(t1.order).toBeNull(); // MUST NOT place order automatically!
     expect(t1.recommendations.length).toBeGreaterThan(0);
 
-    const t2 = runGenieTurn(db, auth, { message: 'Add the first one', conversation_id: t1.conversation_id });
+    const t2 = await runGenieTurn(db, auth, { message: 'Add the first one', conversation_id: t1.conversation_id });
     expect(t2.cart_updated).toBe(true);
 
-    const t3 = runGenieTurn(db, auth, { message: 'Make it two', conversation_id: t1.conversation_id });
+    const t3 = await runGenieTurn(db, auth, { message: 'Make it two', conversation_id: t1.conversation_id });
     expect(t3.cart_updated).toBe(true);
 
-    const t4 = runGenieTurn(db, auth, { message: 'Preview my order', conversation_id: t1.conversation_id });
+    const t4 = await runGenieTurn(db, auth, { message: 'Preview my order', conversation_id: t1.conversation_id });
     expect(t4.preview).not.toBeNull();
     expect(t4.state).toBe('AWAITING_CONFIRMATION');
 
-    const t5 = runGenieTurn(db, auth, { message: 'Yes, confirm', conversation_id: t1.conversation_id });
+    const t5 = await runGenieTurn(db, auth, { message: 'Yes, confirm', conversation_id: t1.conversation_id });
     expect(t5.order).not.toBeNull();
     expect(t5.order?.status).toBe('PLACED');
   });

@@ -299,8 +299,8 @@ export async function placeOrder(
     );
   }
 
-  const lookup = await db.query<{ cart_id: string }>(
-    'SELECT cart_id FROM order_confirmations WHERE id = $1',
+  const lookup = await db.query<{ cart_id: string; user_id: string }>(
+    'SELECT cart_id, user_id FROM order_confirmations WHERE id = $1',
     [input.confirmation_id],
   );
 
@@ -310,6 +310,12 @@ export async function placeOrder(
       'CONFIRMATION_INVALID',
       'Confirmation ID not found. Please call preview_order first.',
     );
+  }
+
+  // Check ownership before looking at the caller's cart or idempotency key.
+  // Keep the existing locked confirmation check inside the transaction too.
+  if (lookup.rows[0].user_id !== auth.user.id) {
+    throw new DomainError(403, 'FORBIDDEN', 'This confirmation ID does not belong to your account.');
   }
 
   const confirmationCartId = lookup.rows[0].cart_id;

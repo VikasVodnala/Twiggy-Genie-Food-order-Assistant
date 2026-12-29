@@ -1,11 +1,12 @@
 
-import { getDb, closeDb } from './db.js';
+import { getDb, closeDb, initializeDatabase } from './db.js';
 import { seedDatabase } from './seed.js';
 
 async function main(): Promise<void> {
   const db = getDb();
 
   try {
+    await initializeDatabase(db);
     const result = await seedDatabase(db);
 
     console.log(

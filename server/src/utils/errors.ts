@@ -18,3 +18,12 @@ export class DomainError extends Error {
     this.details = details;
   }
 }
+
+/** Only log machine-readable error codes, never raw credentials or DSNs. */
+export function safeErrorCode(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = error.code;
+    if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)) return code;
+  }
+  return 'UNKNOWN';
+}
